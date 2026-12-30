@@ -1,0 +1,183 @@
+/// The program: runs a script of statements and prints each result as CSV.
+namespace duck
+
+const USAGE: str = """
+    usage: duckblood [options] [file.sql]
+
+      -c "<sql>"    run these statements
+      --threads N   threads for a query (default: all)
+      --repeat N    run every SELECT N times and print the last result
+      --timer       print the nanoseconds of every run to stderr
+      --help        print this
+    """
+
+struct Args { sql: Vec<u8> = [], given: bool = false, threads: u64 = 0, repeat: u64 = 1, timer: bool = false, help: bool = false }
+
+fn read_args(args: [str]) -> Args needs { std.sys.Fs } fails { Fail } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--timer" { a.timer = true; continue }
+        if arg == "--help" || arg == "-h" { a.help = true; continue }
+        if arg == "--threads" || arg == "--repeat" || arg == "-c" {
+            if i == args.len() { fail bad("$arg needs a value") }
+            let v = args[i]
+            i += 1
+            if arg == "-c" {
+                add_bytes(mut a.sql, v)
+                a.given = true
+                continue
+            }
+            let (n, end) = read_num(v, 0, 0)
+            if end != v.len() || n < 1 || n > 1000000 { fail bad("$arg needs a number above 0") }
+            if arg == "--threads" { a.threads = n.to_u64() } else { a.repeat = n.to_u64() }
+            continue
+        }
+        if arg.starts_with("-") || a.given { fail bad(USAGE) }
+        let text = std.sys.Fs.read(arg) catch { _ => fail bad("cannot read $arg") }
+        add_bytes(mut a.sql, text)
+        a.given = true
+    }
+    a
+}
+
+fn add_text(mut out: Vec<u8>, s: str) { add_bytes(mut out, s) }
+
+/// A field, in quotes if it needs them.
+fn add_field(mut out: Vec<u8>, s: [u8]) {
+    let plain = true
+    for c in s { if c == ',' || c == '"' || c == '\n' || c == '\r' { plain = false } }
+    if plain { add_bytes(mut out, s); return }
+    out.push('"')
+    for c in s {
+        if c == '"' { out.push(c) }
+        out.push(c)
+    }
+    out.push('"')
+}
+
+fn add_padded(mut out: Vec<u8>, v: u64, width: u64) {
+    let s = "$v"
+    for _ in s.len()..std.num.max(width, s.len()) { out.push('0') }
+    add_text(mut out, s)
+}
+
+fn add_value(mut out: Vec<u8>, db: Db, ty: Ty, v: i64) {
+    if is_null(ty, v) { add_text(mut out, "NULL"); return }
+    match ty {
+        .Int => add_text(mut out, "$v")
+        .Dec(scale) => {
+            if v < 0 { out.push('-') }
+            let size = (if v < 0 { 0 - v } else { v }).to_u64()
+            let unit = power(scale).to_u64()
+            add_padded(mut out, size / unit, 1)
+            if scale > 0 {
+                out.push('.')
+                add_padded(mut out, size % unit, scale)
+            }
+        }
+        .Dbl => {
+            let x = dbl(v)
+            add_text(mut out, "$x")
+        }
+        .Date => {
+            let (y, m, d) = date_of(v)
+            add_padded(mut out, y.to_u64(), 4)
+            out.push('-')
+            add_padded(mut out, m.to_u64(), 2)
+            out.push('-')
+            add_padded(mut out, d.to_u64(), 2)
+        }
+        .Bool => add_text(mut out, if v != 0 { "true" } else { "false" })
+        .Str(t) => add_field(mut out, db.texts[t].get(v.to_u64()))
+        .Short => {
+            let s: Vec<u8> = []
+            for i in 0..7u64 {
+                let c = ((v.to_u64() >> (48 - i * 8)) & 255).to_u8()
+                if c != 0 { s.push(c) }
+            }
+            add_field(mut out, s)
+        }
+    }
+}
+
+fn add_result(mut out: Vec<u8>, db: Db, r: Out) {
+    for i in 0..r.names.len() {
+        if i > 0 { out.push(',') }
+        add_field(mut out, r.names[i])
+    }
+    out.push('\n')
+    for row in 0..r.rows() {
+        for i in 0..r.cols.len() {
+            if i > 0 { out.push(',') }
+            add_value(mut out, db, r.tys[i], r.cols[i][row])
+        }
+        out.push('\n')
+    }
+}
+
+/// Runs a SELECT. With `print`, its result goes to `out`. What it adds to the database is dropped.
+fn select(mut db: Db, ast: Ast, root: u64, print: bool, mut out: Vec<u8>) -> u64 needs { std.tasks.Tasks } fails { Fail } {
+    let tables = db.tables.len()
+    let texts = db.texts.len()
+    let p = Planner { db: std.mem.replace(mut db, Db {}) }
+    let done = try p.select(ast, root)
+    let end = std.perf.now_ns()
+    if print && done is .Ok(r) { add_result(mut out, p.db, r) }
+    db = std.mem.replace(mut p.db, Db {})
+    db.tables.truncate(tables)
+    db.texts.truncate(texts)
+    let _ = done?
+    end
+}
+
+/// Runs a script and returns what it prints. `timer` gets a line for each run.
+fn run_script(mut db: Db, sql: [u8], repeat: u64, mut out: Vec<u8>, mut timer: Vec<str>) needs { std.os.Libc, std.tasks.Tasks } fails { Fail } {
+    for s in parse(sql)? {
+        let begin = std.perf.now_ns()
+        match s {
+            .Create { name, cols } => {
+                if db.table(name).is_some() { fail bad("the table \"$name\" exists already") }
+                let t = Table { name: name.clone(), cols: [], rows: 0 }
+                for (col, ty) in cols { t.cols.push(Column { name: col.clone(), ty, data: .I64([]), lo: 0, hi: 0 }) }
+                db.tables.push(move t)
+                timer.push("create ${std.perf.now_ns() - begin}")
+            }
+            .Copy { table, path, header, delim } => {
+                let .Some(t) = db.table(table) else { fail bad("there is no table \"$table\"") }
+                let _ = load_csv(mut db, t, path, header, delim)?
+                timer.push("copy ${std.perf.now_ns() - begin}")
+            }
+            .Select { ast: _, root: _, from, to } => {
+                for i in 0..repeat {
+                    // Every run parses again, so that the time covers the whole query.
+                    let start = std.perf.now_ns()
+                    for again in parse(sql[from..to])? {
+                        if again is .Select { ast, root, from: _, to: _ } {
+                            let end = select(mut db, ast, root, i + 1 == repeat, mut out)?
+                            timer.push("select ${end - start}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let args = std.os.args()
+        let a = read_args(args) catch { e => { std.sys.Stdio.eprintln("duckblood: ${e.msg}"); return 1 } }
+        if a.help || !a.given { std.sys.Stdio.eprintln(USAGE); return if a.help { 0 } else { 1 } }
+        let db = Db { threads: if a.threads == 0 { std.os.cpu_count() } else { a.threads } }
+        let out: Vec<u8> = []
+        let timer: Vec<str> = []
+        let done = try run_script(mut db, a.sql, a.repeat, mut out, mut timer)
+        let wrote = try std.sys.Stdio.write_out(out)
+        if a.timer { for line in timer { std.sys.Stdio.eprintln(line) } }
+        if done is .Err(e) { std.sys.Stdio.eprintln("duckblood: ${e.msg}"); return 1 }
+        if wrote is .Err(_) { 1 } else { 0 }
+    }
+}

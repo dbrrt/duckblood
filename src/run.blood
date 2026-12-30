@@ -1,0 +1,1035 @@
+/// Pipelines: a source of rows, steps that filter them or join them to tables in memory, and a sink.
+/// Threads take pieces of the source from a counter and each has a sink of its own.
+namespace duck
+
+const MORSEL: u64 = 32768
+/// Rows that one thread takes when it works on whole vectors.
+const PIECE: u64 = 32768
+const RELAXED: std.sync.Ordering = .Relaxed
+
+pub struct Range { col: u64, lo: i64, hi: i64 }
+
+@derive(Copy, Eq)
+pub enum JoinKind { Inner, Left, Semi, Anti }
+
+@derive(Copy, Eq)
+enum Shape {
+    /// The key is the row number plus `lo`.
+    Serial
+    /// `heads` has an entry for each key.
+    Direct
+    Hashed
+}
+
+/// The build side of a join: tuples of row ids, found by key.
+pub struct Join {
+    rels: Vec<u64>
+    ids: Vec<Vec<u32>>
+    /// Several keys are packed into one number.
+    lo: Vec<i64>
+    span: Vec<u64>
+    total: u64
+    shape: Shape
+    /// No key comes twice.
+    unique: bool
+    /// `heads` holds row ids of the only relation, not tuples.
+    rows: bool
+    heads: Vec<Atomic<u32>>
+    next: Vec<Atomic<u32>>
+    keys: Vec<u64>
+    /// Which keys exist, if that takes little memory.
+    seen: Vec<Atomic<u64>>
+}
+
+pub struct Probe {
+    join: Join
+    kind: JoinKind
+    keys: Vec<u64>
+    /// Another condition of a left, semi or anti join.
+    rest: Option<u64>
+}
+
+pub enum Act { Keep(u64), Probe(Probe) }
+
+/// `live` are the relations that rows have ids of before the step.
+pub struct Step { live: Vec<u64>, act: Act }
+
+pub enum Src {
+    Scan { rel: u64, ranges: Vec<Range> }
+    Ids { rels: Vec<u64>, ids: Vec<Vec<u32>> }
+    Groups
+}
+
+pub struct Pipe {
+    src: Src
+    rows: u64
+    steps: Vec<Step> = []
+    rels: Vec<u64>
+    /// How many rows come out, about.
+    est: f64
+}
+
+/// `safe`: another aggregate tells whether the sum overflowed.
+pub struct Agg { f: Fun, arg: u64, ty: Ty, null: bool, safe: bool = false }
+
+/// GROUP BY: how keys become one number.
+pub struct GroupBy {
+    keys: Vec<u64>
+    aggs: Vec<Agg>
+    lo: Vec<i64>
+    span: Vec<u64>
+    total: u64
+    /// The number tells the keys apart.
+    exact: bool
+    direct: bool
+}
+
+pub struct Groups {
+    n: u64 = 0
+    keys: Vec<u64> = []
+    cols: Vec<Vec<i64>> = []
+    acc: Vec<Vec<i64>> = []
+    slots: Vec<u32>
+    /// The key of the first slot, if they are direct.
+    base: u64 = 0
+    at: Vec<u32>
+    pack: Vec<u64>
+    rows: u64 = 0
+}
+
+pub struct Top { nodes: Vec<u64>, order: Vec<(u64, bool)>, limit: u64 }
+
+pub enum Spec {
+    Ids { nodes: Vec<u64> }
+    Group(GroupBy)
+    Rows(Top)
+}
+
+/// What a thread has collected. Which fields matter depends on the `Spec`.
+pub struct Sink {
+    ids: Vec<Vec<u32>> = []
+    vals: Vec<Vec<i64>> = []
+    groups: Groups
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mix(x: u64) -> u64 {
+    let h = (x ^ (x >> 32)) * 0x9e37_79b9_7f4a_7c15
+    h ^ (h >> 29)
+}
+
+fn extend<T: Copy>(mut v: Vec<T>, s: [T]) {
+    v.reserve(s.len())
+    for i in 0..s.len() { v.push(s[i]) }
+}
+
+/// Groups with room for `size` keys from `base` on, if they are direct.
+fn GroupBy.start(g: GroupBy, base: u64, size: u64) -> Groups {
+    let s = Groups { base, slots: Vec.filled(if g.direct { size } else { 1024 }, 0), at: Vec.filled(STEP, 0), pack: Vec.filled(STEP, 0) }
+    for _ in 0..g.keys.len() { s.cols.push([]) }
+    for _ in 0..g.aggs.len() { s.acc.push([]) }
+    if g.keys.len() == 0 { let _ = s.open(g, 0) }
+    s
+}
+
+/// A new group. Its number.
+fn Groups.open(mut s: Groups, g: GroupBy, key: u64) -> u64 {
+    s.keys.push(key)
+    for i in 0..g.aggs.len() {
+        s.acc[i].push(match g.aggs[i].f {
+            .Min => if g.aggs[i].ty is .Dbl { bits(std.f64.INFINITY) } else { HIGH }
+            .Max => if g.aggs[i].ty is .Dbl { bits(std.f64.NEG_INFINITY) } else { LOW }
+            .Any => NULL
+            _ => 0
+        })
+    }
+    s.n += 1
+    s.n - 1
+}
+
+/// Packs the keys of a batch into `out`. A key outside of the ranges becomes `NONE`.
+@overflow(wrap)
+fn pack_keys(mut out: Vec<u64>, b: Batch, nodes: [u64], lo: [i64], span: [u64]) {
+    let n = b.n
+    let o: [u64] = out.slice_mut(0, n)
+    for k in 0..lo.len() {
+        let v = b.regs[nodes[k]].view_of()[0..n]
+        let base = lo[k]
+        let size = span[k]
+        if k == 0 {
+            for i in 0..n {
+                let x = (v[i] - base).to_u64()
+                o[i] = if x < size { x } else { NONE }
+            }
+        } else {
+            for i in 0..n {
+                let x = (v[i] - base).to_u64()
+                o[i] = if x < size && o[i] != NONE { o[i] * size + x } else { NONE }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn Join.find(j: Join, k: u64) -> u32 {
+    if k >= j.total { return 0 }
+    match j.shape {
+        .Serial => k.to_u32() + 1
+        .Direct => j.heads[k].load(RELAXED)
+        .Hashed => {
+            if j.seen.len() > 0 && (j.seen[k >> 6].load(RELAXED) >> (k & 63)) & 1 == 0 { return 0 }
+            j.walk(j.heads[mix(k) & (j.heads.len() - 1)].load(RELAXED), k)
+        }
+    }
+}
+
+/// The first tuple with key `k` from `t` on.
+@inline
+fn Join.walk(j: Join, t0: u32, k: u64) -> u32 {
+    let t = t0
+    while t != 0 && j.keys[t.to_u64() - 1] != k { t = j.next[t.to_u64() - 1].load(RELAXED) }
+    t
+}
+
+@inline
+fn Join.after(j: Join, t: u32, k: u64) -> u32 {
+    if j.unique { return 0 }
+    let u = j.next[t.to_u64() - 1].load(RELAXED)
+    if j.shape is .Hashed { j.walk(u, k) } else { u }
+}
+
+/// Sets the ids of the build side from the tuples in `hit`.
+fn Join.bring(j: Join, mut to: Batch, n: u64) {
+    for r in 0..j.rels.len() {
+        to.hold(j.rels[r])
+        let out: [u32] = to.ids[j.rels[r]].slice_mut(0, n)
+        let hit = to.hit.view_of()[0..n]
+        if j.rows || j.shape is .Serial {
+            for i in 0..n { out[i] = hit[i] }
+        } else {
+            let ids = j.ids[r].view_of()
+            for i in 0..n { out[i] = if hit[i] == NO_ROW { NO_ROW } else { ids[hit[i].to_u64()] } }
+        }
+    }
+}
+
+fn prepare(db: Db, q: Prog, own: [Vec<i64>], p: Probe, mut b: Batch) {
+    for e in p.keys { eval(db, q, own, mut b, e) }
+    let pack: Vec<u64> = std.mem.take(mut b.pack)
+    if pack.len() == 0 { pack = Vec.filled(STEP, 0) }
+    if p.join.lo.len() == 0 {
+        for i in 0..STEP { pack[i] = 0 }
+    } else {
+        pack_keys(mut pack, b, p.keys, p.join.lo, p.join.span)
+    }
+    b.pack = move pack
+    if b.hit.len() == 0 {
+        b.hit = Vec.filled(STEP, 0)
+        b.from = Vec.filled(STEP, 0)
+        b.mark = Vec.filled(STEP, 0)
+    }
+}
+
+/// A join in which each row finds at most one tuple: the batch stays the same.
+fn probe_one(p: Probe, mut b: Batch, live: [u64]) {
+    let n = b.n
+    let k: u64 = 0
+    let pack = b.pack.view_of()[0..n]
+    if p.kind is .Left {
+        for i in 0..n { b.hit[i] = p.join.find(pack[i]).wrapping_sub(1) }
+        p.join.bring(mut b, n)
+        b.fresh_keep()
+        return
+    }
+    let pick: [u32] = b.pick.slice_mut(0, n)
+    let hit: [u32] = b.hit.slice_mut(0, n)
+    if p.kind is .Anti {
+        for i in 0..n {
+            pick[k] = i.to_u32()
+            k += if p.join.find(pack[i]) == 0 { 1 } else { 0 }
+        }
+    } else {
+        for i in 0..n {
+            let t = p.join.find(pack[i])
+            pick[k] = i.to_u32()
+            hit[k] = t.wrapping_sub(1)
+            k += if t != 0 { 1 } else { 0 }
+        }
+    }
+    if k < n { b.gather(k, live) }
+    if p.kind is .Inner { p.join.bring(mut b, k) }
+}
+
+struct Flow { at: u64, live: Vec<u64> }
+
+/// Gives the rows in `next`, whose origins are in `from`, to the rest of the pipeline.
+fn emit(db: Db, q: Prog, own: [Vec<i64>], pipe: Pipe, spec: Spec, i: u64, p: Probe, mut b: Batch, mut next: Batch, k: u64, mut deep: Vec<Batch>, mut sink: Sink, sure: bool) {
+    let live = pipe.steps[i].live.view_of()
+    for r in live {
+        next.hold(r)
+        let out: [u32] = next.ids[r].slice_mut(0, k)
+        let ids = b.ids[r].view_of()
+        for x in 0..k { out[x] = ids[next.from[x].to_u64()] }
+    }
+    next.fresh(k)
+    p.join.bring(mut next, k)
+    if p.rest is .Some(e) && !sure {
+        eval(db, q, own, mut next, e)
+        for x in 0..k { if next.regs[e][x] == 1 { b.mark[next.from[x].to_u64()] = 1 } }
+        if p.kind is .Semi | .Anti { return }
+        let all = live.to_vec()
+        for r in p.join.rels { all.push(r) }
+        next.keep(e, all)
+    }
+    flow(db, q, own, pipe, spec, i + 1, mut next, mut deep, mut sink)
+}
+
+/// A join in which a row can find several tuples. Returns whether the rows of `b` still go on.
+fn probe_many(db: Db, q: Prog, own: [Vec<i64>], pipe: Pipe, spec: Spec, i: u64, p: Probe, mut b: Batch, mut deep: Vec<Batch>, mut sink: Sink) -> bool {
+    let next = (try deep.pop()).ok() ?? Batch.new(q)
+    if next.hit.len() == 0 {
+        next.hit = Vec.filled(STEP, 0)
+        next.from = Vec.filled(STEP, 0)
+        next.mark = Vec.filled(STEP, 0)
+    }
+    let k: u64 = 0
+    let some = p.rest.is_some()
+    if some { for x in 0..b.n { b.mark[x] = 0 } }
+    for x in 0..b.n {
+        let key = b.pack[x]
+        let t = p.join.find(key)
+        if t == 0 && p.kind is .Left && !some {
+            next.from[k] = x.to_u32()
+            next.hit[k] = NO_ROW
+            k += 1
+            if k == STEP { emit(db, q, own, pipe, spec, i, p, mut b, mut next, k, mut deep, mut sink, false); k = 0 }
+        }
+        while t != 0 {
+            next.from[k] = x.to_u32()
+            next.hit[k] = t - 1
+            k += 1
+            if k == STEP { emit(db, q, own, pipe, spec, i, p, mut b, mut next, k, mut deep, mut sink, false); k = 0 }
+            t = p.join.after(t, key)
+        }
+    }
+    if k > 0 { emit(db, q, own, pipe, spec, i, p, mut b, mut next, k, mut deep, mut sink, false) }
+    let goes_on = p.kind is .Semi | .Anti
+    if goes_on {
+        let want: u8 = if p.kind is .Semi { 1 } else { 0 }
+        k = 0
+        for x in 0..b.n { if b.mark[x] == want { b.pick[k] = x.to_u32(); k += 1 } }
+        b.gather(k, pipe.steps[i].live)
+    } else if some && p.kind is .Left {
+        k = 0
+        for x in 0..b.n { if b.mark[x] == 0 { next.from[k] = x.to_u32(); next.hit[k] = NO_ROW; k += 1 } }
+        if k > 0 { emit(db, q, own, pipe, spec, i, p, mut b, mut next, k, mut deep, mut sink, true) }
+    }
+    deep.push(move next)
+    goes_on
+}
+
+/// Sends a batch through the steps from `from` on and into the sink.
+fn flow(db: Db, q: Prog, own: [Vec<i64>], pipe: Pipe, spec: Spec, from: u64, mut b: Batch, mut deep: Vec<Batch>, mut sink: Sink) {
+    for i in from..pipe.steps.len() {
+        if b.n == 0 { return }
+        let live = pipe.steps[i].live.view_of()
+        match pipe.steps[i].act {
+            .Keep(e) => {
+                eval(db, q, own, mut b, e)
+                b.keep(e, live)
+            }
+            .Probe(p) => {
+                prepare(db, q, own, p, mut b)
+                if p.rest.is_some() || (!p.join.unique && !(p.kind is .Semi | .Anti)) {
+                    if !probe_many(db, q, own, pipe, spec, i, p, mut b, mut deep, mut sink) { return }
+                } else {
+                    probe_one(p, mut b, live)
+                }
+            }
+        }
+    }
+    if b.n > 0 { absorb(db, q, own, pipe, spec, mut b, mut sink) }
+}
+
+fn absorb(db: Db, q: Prog, own: [Vec<i64>], pipe: Pipe, spec: Spec, mut b: Batch, mut sink: Sink) {
+    match spec {
+        .Ids { nodes } => {
+            for e in nodes { eval(db, q, own, mut b, e) }
+            for i in 0..pipe.rels.len() { extend<u32>(mut sink.ids[i], b.ids[pipe.rels[i]].view_of()[0..b.n]) }
+            for i in 0..nodes.len() { extend<i64>(mut sink.vals[i], b.regs[nodes[i]].view_of()[0..b.n]) }
+        }
+        .Group(g) => {
+            for e in g.keys { eval(db, q, own, mut b, e) }
+            for a in g.aggs { if a.arg != NONE { eval(db, q, own, mut b, a.arg) } }
+            sink.groups.take(g, q, b)
+        }
+        .Rows(t) => {
+            for e in t.nodes { eval(db, q, own, mut b, e) }
+            for i in 0..t.nodes.len() { extend<i64>(mut sink.vals[i], b.regs[t.nodes[i]].view_of()[0..b.n]) }
+            if t.limit != NONE && sink.vals[0].len() >= t.limit * 2 + STEP * 2 { sink.vals = first_rows(db, q, t, sink.vals) }
+        }
+    }
+}
+
+/// The group of each row, and its values added to the group.
+fn Groups.take(mut s: Groups, g: GroupBy, q: Prog, b: Batch) {
+    s.rows += b.n
+    if g.keys.len() > 0 { s.assign(g, q, b) }
+    for i in 0..g.aggs.len() {
+        let a = g.aggs[i]
+        let acc: [i64] = s.acc[i].view_of_mut()
+        let at = s.at.view_of()[0..b.n]
+        if a.f is .Count && a.arg == NONE {
+            if g.keys.len() == 0 { acc[0] += b.n.to_i64() } else { for x in at { acc[x.to_u64()] += 1 } }
+            continue
+        }
+        let v = b.regs[a.arg].view_of()[0..b.n]
+        add_up(a, mut acc, at, v, g.keys.len() == 0)
+    }
+}
+
+@overflow(wrap)
+fn add_up(a: Agg, mut acc: [i64], at: [u32], v: [i64], one: bool) {
+    let real = a.ty is .Dbl
+    match a.f {
+        .Count => { for i in 0..v.len() { if !is_null(a.ty, v[i]) { acc[at[i].to_u64()] += 1 } } }
+        .Any => { for i in 0..v.len() { acc[at[i].to_u64()] = v[i] } }
+        .Sum | .Avg => {
+            if real {
+                for i in 0..v.len() {
+                    let x = dbl(v[i])
+                    if x == x { acc[at[i].to_u64()] = bits(dbl(acc[at[i].to_u64()]) + x) }
+                }
+            } else if a.null {
+                for i in 0..v.len() { if v[i] != NULL { acc[at[i].to_u64()] += v[i] } }
+            } else if one {
+                let sum: i64 = 0
+                for x in v { sum += x }
+                acc[0] += sum
+            } else {
+                for i in 0..v.len() { acc[at[i].to_u64()] += v[i] }
+            }
+        }
+        .Min => {
+            for i in 0..v.len() {
+                let g = at[i].to_u64()
+                if real { if dbl(v[i]) < dbl(acc[g]) { acc[g] = v[i] } } else if v[i] < acc[g] && v[i] != NULL { acc[g] = v[i] }
+            }
+        }
+        .Max => {
+            for i in 0..v.len() {
+                let g = at[i].to_u64()
+                if real { if dbl(v[i]) > dbl(acc[g]) { acc[g] = v[i] } } else if v[i] > acc[g] { acc[g] = v[i] }
+            }
+        }
+    }
+}
+
+fn Groups.assign(mut s: Groups, g: GroupBy, q: Prog, b: Batch) {
+    let n = b.n
+    let pack: Vec<u64> = std.mem.take(mut s.pack)
+    let at: Vec<u32> = std.mem.take(mut s.at)
+    if g.exact {
+        pack_groups(mut pack, g, q, b)
+        if g.direct {
+            for i in 0..n {
+                let t = s.slots[pack[i]]
+                if t == 0 {
+                    t = s.open(g, pack[i]).to_u32() + 1
+                    s.slots[pack[i]] = t
+                }
+                at[i] = t - 1
+            }
+        } else {
+            let last: u64 = NONE
+            let was: u32 = 0
+            for i in 0..n {
+                if pack[i] != last {
+                    last = pack[i]
+                    was = s.locate(g, last).to_u32()
+                }
+                at[i] = was
+            }
+        }
+    } else {
+        for i in 0..n { pack[i] = 0 }
+        for e in g.keys {
+            let v = b.regs[e].view_of()[0..n]
+            for i in 0..n { pack[i] = mix(pack[i] ^ v[i].to_u64()) }
+        }
+        for i in 0..n { at[i] = s.locate_wide(g, pack[i]) { c => b.regs[g.keys[c]][i] }.to_u32() }
+    }
+    s.pack = move pack
+    s.at = move at
+}
+
+@overflow(wrap)
+fn pack_groups(mut out: Vec<u64>, g: GroupBy, q: Prog, b: Batch) {
+    let n = b.n
+    for i in 0..n { out[i] = 0 }
+    for k in 0..g.keys.len() {
+        let v = b.regs[g.keys[k]].view_of()[0..n]
+        let o: [u64] = out.slice_mut(0, n)
+        let lo = g.lo[k]
+        let size = g.span[k]
+        if q.nodes[g.keys[k]].null {
+            for i in 0..n { o[i] = o[i] * size + (if v[i] == NULL { size - 1 } else { (v[i] - lo).to_u64() }) }
+        } else {
+            for i in 0..n { o[i] = o[i] * size + (v[i] - lo).to_u64() }
+        }
+    }
+}
+
+/// The group of a packed key.
+@inline
+fn Groups.locate(mut s: Groups, g: GroupBy, key: u64) -> u64 {
+    let mask = s.slots.len() - 1
+    let i = mix(key) & mask
+    loop {
+        let t = s.slots[i].to_u64()
+        if t == 0 { break }
+        if s.keys[t - 1] == key { return t - 1 }
+        i = (i + 1) & mask
+    }
+    s.slots[i] = s.n.to_u32() + 1
+    let at = s.open(g, key)
+    if s.n * 2 > s.slots.len() { s.grow() }
+    at
+}
+
+fn Groups.locate_wide(mut s: Groups, g: GroupBy, key: u64, value: |u64| -> i64) -> u64 {
+    let mask = s.slots.len() - 1
+    let i = mix(key) & mask
+    loop {
+        let t = s.slots[i].to_u64()
+        if t == 0 { break }
+        if s.keys[t - 1] == key {
+            let same = true
+            for c in 0..g.keys.len() { same = same && s.cols[c][t - 1] == value(c) }
+            if same { return t - 1 }
+        }
+        i = (i + 1) & mask
+    }
+    s.slots[i] = s.n.to_u32() + 1
+    for c in 0..g.keys.len() { s.cols[c].push(value(c)) }
+    let at = s.open(g, key)
+    if s.n * 2 > s.slots.len() { s.grow() }
+    at
+}
+
+@cold
+fn Groups.grow(mut s: Groups) {
+    let size = s.slots.len() * 4
+    s.slots = Vec.filled(size, 0)
+    for k in 0..s.n {
+        let j = mix(s.keys[k]) & (size - 1)
+        while s.slots[j] != 0 { j = (j + 1) & (size - 1) }
+        s.slots[j] = k.to_u32() + 1
+    }
+}
+
+/// Adds group `x` of `t` to `s`.
+@overflow(wrap)
+fn Groups.merge(mut s: Groups, g: GroupBy, t: Groups, x: u64) {
+    let to: u64 = 0
+    if g.keys.len() > 0 {
+        if g.direct {
+            let slot = t.keys[x] - s.base
+            let had = s.slots[slot].to_u64()
+            if had == 0 {
+                to = s.open(g, t.keys[x])
+                s.slots[slot] = to.to_u32() + 1
+            } else {
+                to = had - 1
+            }
+        } else if g.exact {
+            to = s.locate(g, t.keys[x])
+        } else {
+            to = s.locate_wide(g, t.keys[x]) { c => t.cols[c][x] }
+        }
+    }
+    for i in 0..g.aggs.len() {
+        let v = t.acc[i][x]
+        let real = g.aggs[i].ty is .Dbl
+        let old = s.acc[i][to]
+        s.acc[i][to] = match g.aggs[i].f {
+            .Count => old + v
+            .Sum | .Avg => if real { bits(dbl(old) + dbl(v)) } else { old + v }
+            .Min => if real { if dbl(v) < dbl(old) { v } else { old } } else { std.num.min(old, v) }
+            .Max => if real { if dbl(v) > dbl(old) { v } else { old } } else { std.num.max(old, v) }
+            .Any => if v == NULL { old } else { v }
+        }
+    }
+}
+
+/// The columns of finished groups: keys, then aggregates.
+fn Groups.finish(move s: Groups, g: GroupBy, q: Prog) -> Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = []
+    if g.exact && g.keys.len() > 0 {
+        let step = g.total
+        for k in 0..g.keys.len() {
+            let size = g.span[k]
+            step = step / size
+            let lo = g.lo[k]
+            let null = q.nodes[g.keys[k]].null
+            out.push([if null && key / step % size == size - 1 { NULL } else { lo + (key / step % size).to_i64() } for key in s.keys])
+        }
+    } else {
+        for c in move s.cols { out.push(move c) }
+    }
+    for c in move s.acc { out.push(move c) }
+    out
+}
+
+fn compare_rows(db: Db, q: Prog, t: Top, cols: [Vec<i64>], a: u64, b: u64) -> Ordering {
+    for (c, desc) in t.order {
+        let ty = q.nodes[t.nodes[c]].ty
+        let x = cols[c][a]
+        let y = cols[c][b]
+        if x == y { continue }
+        let u = is_null(ty, x)
+        let v = is_null(ty, y)
+        if u || v {
+            if u && v { continue }
+            return if u { .Greater } else { .Less }
+        }
+        let less = x < y
+        if ty is .Dbl {
+            if dbl(x) == dbl(y) { continue }
+            less = dbl(x) < dbl(y)
+        }
+        if ty is .Str(s) && !db.texts[s].sorted {
+            match std.bytes.cmp(db.texts[s].get(x.to_u64()), db.texts[s].get(y.to_u64())) {
+                .Equal => { continue }
+                .Less => { less = true }
+                .Greater => { less = false }
+            }
+        }
+        return if less != desc { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+/// The rows in order, up to the limit.
+pub fn first_rows(db: Db, q: Prog, t: Top, cols: [Vec<i64>]) -> Vec<Vec<i64>> {
+    let n = cols[0].len()
+    let order: Vec<u32> = Vec.from_fn(n) { i => i.to_u32() }
+    if t.order.len() > 0 { order.sort_unstable_by { a, b => compare_rows(db, q, t, cols, a.to_u64(), b.to_u64()) } }
+    if order.len() > t.limit { order.truncate(t.limit) }
+    let out: Vec<Vec<i64>> = []
+    for c in cols { out.push([c[i.to_u64()] for i in order]) }
+    out
+}
+
+fn mask_range<T: Num>(mut m: [u8], v: [T], lo: i64, hi: i64, first: bool) {
+    if v.len() != m.len() { return }
+    let a = T.cut(lo)
+    let z = T.cut(hi)
+    if first {
+        for i in 0..m.len() { m[i] = if T.within(v[i], a, z) { 1 } else { 0 } }
+    } else {
+        for i in 0..m.len() { m[i] = m[i] & (if T.within(v[i], a, z) { 1 } else { 0 }) }
+    }
+}
+
+/// The rows from `at` on that are in all ranges, into the batch.
+fn scan(db: Db, q: Prog, rel: u64, ranges: [Range], mut b: Batch, mut m: Vec<u8>, at: u64, n: u64) {
+    b.hold(rel)
+    let ids: [u32] = b.ids[rel].slice_mut(0, STEP)
+    if ranges.len() == 0 {
+        for i in 0..n { ids[i] = (at + i).to_u32() }
+        b.fresh(n)
+        b.flat = rel
+        return
+    }
+    let mm: [u8] = m.slice_mut(0, n)
+    for r in 0..ranges.len() {
+        let c = ranges[r]
+        match db.tables[q.rels[rel].table].cols[c.col].data {
+            .U8(v) => mask_range<u8>(mut mm, v.view_of()[at..at + n], c.lo, c.hi, r == 0)
+            .I16(v) => mask_range<i16>(mut mm, v.view_of()[at..at + n], c.lo, c.hi, r == 0)
+            .I32(v) => mask_range<i32>(mut mm, v.view_of()[at..at + n], c.lo, c.hi, r == 0)
+            .I64(v) => mask_range<i64>(mut mm, v.view_of()[at..at + n], c.lo, c.hi, r == 0)
+            .Row => {
+                for i in 0..n {
+                    let x = (at + i).to_i64()
+                    let ok = x >= c.lo && x <= c.hi && (r == 0 || mm[i] == 1)
+                    mm[i] = if ok { 1 } else { 0 }
+                }
+            }
+        }
+    }
+    let k: u64 = 0
+    for i in 0..n {
+        ids[k] = (at + i).to_u32()
+        k += mm[i].to_u64()
+    }
+    b.fresh(k)
+    if k == n { b.flat = rel }
+}
+
+pub fn new_sink(pipe: Pipe, spec: Spec) -> Sink {
+    let s = Sink { groups: if spec is .Group(g) { g.start(0, g.total) } else { Groups { slots: [], at: [], pack: [] } } }
+    let vals = match spec {
+        .Ids { nodes } => nodes.len()
+        .Rows(t) => t.nodes.len()
+        .Group(_) => 0
+    }
+    for _ in 0..vals { s.vals.push([]) }
+    for _ in pipe.rels { s.ids.push([]) }
+    s
+}
+
+/// Runs a pipeline on this thread, for the pieces that `next` gives out.
+fn work(db: Db, q: Prog, own: [Vec<i64>], pipe: Pipe, spec: Spec, rows: u64, next: Atomic<u64>) -> (Sink, bool) {
+    let b = Batch.new(q)
+    let deep: Vec<Batch> = []
+    let sink = new_sink(pipe, spec)
+    let m: Vec<u8> = Vec.filled(STEP, 0)
+    loop {
+        let from = next.fetch_add(1, RELAXED) * MORSEL
+        if from >= rows { break }
+        let end = std.num.min(from + MORSEL, rows)
+        let at = from
+        while at < end {
+            let n = std.num.min(STEP, end - at)
+            match pipe.src {
+                .Scan { rel, ranges } => scan(db, q, rel, ranges, mut b, mut m, at, n)
+                .Ids { rels, ids } => {
+                    for r in 0..rels.len() {
+                        b.hold(rels[r])
+                        let out: [u32] = b.ids[rels[r]].slice_mut(0, n)
+                        let part = ids[r].view_of()[at..at + n]
+                        for i in 0..n { out[i] = part[i] }
+                    }
+                    b.fresh(n)
+                }
+                .Groups => {
+                    let r = q.rels.len()
+                    b.hold(r)
+                    for i in 0..n { b.ids[r][i] = (at + i).to_u32() }
+                    b.fresh(n)
+                    b.flat = r
+                }
+            }
+            flow(db, q, own, pipe, spec, 0, mut b, mut deep, mut sink)
+            at += n
+        }
+    }
+    let over = b.over
+    for d in deep { over = over || d.over }
+    (move sink, over)
+}
+
+/// Runs a pipeline on all threads. A sink for each.
+pub fn run(db: Db, q: Prog, own: [Vec<i64>], pipe: Pipe, spec: Spec) -> Vec<Sink> needs { std.tasks.Tasks } fails { Fail } {
+    run_rows(db, q, own, pipe, spec, pipe.rows)?
+}
+
+fn run_rows(db: Db, q: Prog, own: [Vec<i64>], pipe: Pipe, spec: Spec, rows: u64) -> Vec<Sink> needs { std.tasks.Tasks } fails { Fail } {
+    let next: Atomic<u64> = Atomic.new<u64>(0)
+    let threads = std.num.min(db.threads, (rows + MORSEL - 1) / MORSEL)
+    let out: Vec<Sink> = []
+    let over = false
+    if threads <= 1 {
+        let (s, o) = work(db, q, own, pipe, spec, rows, next)
+        out.push(move s)
+        over = o
+    } else {
+        let all = std.tasks.for_n_bounded<(Sink, bool)>(threads, threads) { _ => work(db, q, own, pipe, spec, rows, next) }
+        for r in move all {
+            let (s, o) = move r
+            out.push(move s)
+            over = over || o
+        }
+    }
+    if over { fail Fail { msg: "a number does not fit into 18 digits" } }
+    out
+}
+
+/// Runs a pipeline over the groups in `chunks`, up to a limit in each.
+pub fn run_groups(db: Db, q: Prog, chunks: Vec<(u64, Vec<Vec<i64>>)>, pipe: Pipe, t: Top) -> Vec<Vec<i64>> needs { std.tasks.Tasks } fails { Fail } {
+    let spec: Spec = .Rows(Top { nodes: t.nodes.clone(), order: t.order.clone(), limit: t.limit })
+    let parts: Vec<Sink> = []
+    if chunks.len() == 1 {
+        parts = run_rows(db, q, chunks[0].1, pipe, spec, chunks[0].0)?
+    } else {
+        let over = false
+        let all = std.tasks.for_n_bounded<(Sink, bool)>(chunks.len(), db.threads) { i =>
+            work(db, q, chunks[i].1, pipe, spec, chunks[i].0, Atomic.new<u64>(0))
+        }
+        for r in move all {
+            let (s, o) = move r
+            parts.push(move s)
+            over = over || o
+        }
+        if over { fail Fail { msg: "a number does not fit into 18 digits" } }
+    }
+    top(db, q, t, move parts)
+}
+
+/// The rows of all threads together, in order.
+pub fn top(db: Db, q: Prog, t: Top, move parts: Vec<Sink>) -> Vec<Vec<i64>> {
+    let cols: Vec<Vec<i64>> = [Vec.with_capacity<i64>(0) for _ in t.nodes]
+    for p in parts { for i in 0..cols.len() { extend<i64>(mut cols[i], p.vals[i]) } }
+    if t.order.len() == 0 && (cols.len() == 0 || cols[0].len() <= t.limit) { return cols }
+    first_rows(db, q, t, cols)
+}
+
+/// The share of rows that pass, from a few places of the source.
+pub fn sample(db: Db, q: Prog, pipe: Pipe) -> f64 {
+    let .Scan { rel, ranges } = pipe.src else { return 1.0 }
+    if pipe.rows == 0 || (ranges.len() == 0 && pipe.steps.len() == 0) { return 1.0 }
+    let spots: u64 = if pipe.rows <= STEP { 1 } else { 8 }
+    let b = Batch.new(q)
+    let deep: Vec<Batch> = []
+    let m: Vec<u8> = Vec.filled(STEP, 0)
+    let spec: Spec = .Ids { nodes: [] }
+    let sink = new_sink(pipe, spec)
+    let n = std.num.min(STEP, pipe.rows)
+    for i in 0..spots {
+        scan(db, q, rel, ranges, mut b, mut m, if spots == 1 { 0 } else { (pipe.rows - n) / (spots - 1) * i }, n)
+        flow(db, q, [], pipe, spec, 0, mut b, mut deep, mut sink)
+    }
+    (sink.ids[0].len().to_f64() + 0.5) / (n * spots).to_f64()
+}
+
+/// Runs a pipeline and collects the ids of its rows and the values of `nodes`.
+pub fn collect(db: Db, q: Prog, pipe: Pipe, move nodes: Vec<u64>) -> (Vec<Vec<u32>>, Vec<Vec<i64>>) needs { std.tasks.Tasks } fails { Fail } {
+    let parts = run(db, q, [], pipe, .Ids { nodes: move nodes })?
+    let ids: Vec<Vec<u32>> = []
+    let vals: Vec<Vec<i64>> = []
+    let rows: u64 = 0
+    let from: Vec<u64> = []
+    for p in parts { from.push(rows); if p.ids.len() > 0 { rows += p.ids[0].len() } }
+    if parts.len() > 1 && rows > PIECE {
+        for k in 0..parts[0].ids.len() {
+            let all: Vec<u32> = Vec.filled(rows, 0)
+            std.tasks.par_for_chunks_mut<u32>(mut all.view_of_mut(), PIECE) { i, mut out => gather<u32>(parts, from, i * PIECE, mut out) { s => s.ids[k].view_of() } }
+            ids.push(move all)
+        }
+        for k in 0..parts[0].vals.len() {
+            let all: Vec<i64> = Vec.filled(rows, 0)
+            std.tasks.par_for_chunks_mut<i64>(mut all.view_of_mut(), PIECE) { i, mut out => gather<i64>(parts, from, i * PIECE, mut out) { s => s.vals[k].view_of() } }
+            vals.push(move all)
+        }
+        return (move ids, move vals)
+    }
+    let first = true
+    for p in move parts {
+        if first {
+            ids = std.mem.take(mut p.ids)
+            vals = std.mem.take(mut p.vals)
+            first = false
+        } else {
+            for k in 0..ids.len() { extend<u32>(mut ids[k], p.ids[k]) }
+            for k in 0..vals.len() { extend<i64>(mut vals[k], p.vals[k]) }
+        }
+    }
+    (move ids, move vals)
+}
+
+/// Rows `at` and on of all parts, where part `i` starts at row `from[i]`.
+fn gather<T: Copy>(parts: [Sink], from: [u64], at: u64, mut out: [T], column: |Sink| -> [T]) {
+    let n = out.len()
+    let done: u64 = 0
+    let i: u64 = 0
+    while i + 1 < parts.len() && from[i + 1] <= at { i += 1 }
+    while done < n {
+        let s = column(parts[i])
+        let first = at + done - from[i]
+        let some = std.num.min(n - done, s.len() - first)
+        for k in 0..some { out[done + k] = s[first + k] }
+        done += some
+        i += 1
+    }
+}
+
+/// The smallest and the largest value that is not NULL.
+fn bounds(v: [i64], threads: u64) -> (i64, i64) needs { std.tasks.Tasks } {
+    if threads <= 1 || v.len() < PIECE * 2 { return bounds_of(v) }
+    let all = std.tasks.for_n_bounded<(i64, i64)>((v.len() + PIECE - 1) / PIECE, threads) { i =>
+        bounds_of(v[i * PIECE..std.num.min((i + 1) * PIECE, v.len())])
+    }
+    let lo = HIGH
+    let hi = LOW
+    for (a, b) in all { lo = std.num.min(lo, a); hi = std.num.max(hi, b) }
+    (lo, hi)
+}
+
+fn bounds_of(v: [i64]) -> (i64, i64) {
+    let lo = HIGH
+    let hi = LOW
+    for x in v { if x != NULL { lo = std.num.min(lo, x); hi = std.num.max(hi, x) } }
+    (lo, hi)
+}
+
+/// A join with tuples of row ids by key. Uses as many of the keys as fit into one number.
+pub fn build(db: Db, rels: [u64], move ids: Vec<Vec<u32>>, vals: [Vec<i64>], sure: bool) -> Join needs { std.tasks.Tasks } fails { Fail } {
+    let n: u64 = if ids.len() > 0 { ids[0].len() } else { 0 }
+    let j = Join { rels: rels.to_vec(), ids: [], lo: [], span: [], total: 1, shape: .Direct, unique: true, rows: sure && ids.len() == 1, heads: [], next: [], keys: [], seen: [] }
+    for v in vals {
+        let (lo, hi) = bounds(v, db.threads)
+        if n == 0 || lo > hi { lo = 0; hi = 0 }
+        let size = (hi.to_f64() - lo.to_f64() + 1.0) * j.total.to_f64()
+        if size > 4.0e18 {
+            if j.lo.len() == 0 { fail Fail { msg: "the key of a join has too wide a range" } }
+            break
+        }
+        j.lo.push(lo)
+        j.span.push((hi - lo).to_u64() + 1)
+        j.total *= (hi - lo).to_u64() + 1
+    }
+    let pack: Vec<u64> = Vec.filled(n, 0)
+    if n < PIECE * 2 || db.threads <= 1 {
+        pack_vals(mut pack.view_of_mut(), vals, 0, j.lo, j.span)
+    } else {
+        std.tasks.par_for_chunks_mut<u64>(mut pack.view_of_mut(), PIECE) { i, mut out => pack_vals(mut out, vals, i * PIECE, j.lo, j.span) }
+    }
+    if j.total > n * 8 + 65536 {
+        j.shape = .Hashed
+        j.rows = false
+        if j.total <= 1u64 << 26 { j.seen = Vec.zeroed_atomic_u64(j.total / 64 + 1) }
+    }
+    let size: u64 = 16
+    while size < n * 2 { size *= 2 }
+    j.heads = Vec.zeroed_atomic_u32(if j.shape is .Hashed { size } else { j.total })
+    if !(sure && j.shape is .Direct) { j.next = Vec.zeroed_atomic_u32(n) }
+    j.ids = move ids
+    let threads = if n < 65536 { 1 } else { db.threads }
+    let twice = j.spread(pack, n, threads, false)
+    if j.shape is .Hashed {
+        j.keys = move pack
+        if !sure { twice = j.spread([], n, threads, true) }
+    }
+    j.unique = !twice || sure
+    j
+}
+
+/// Inserts all tuples, or looks for repeated keys. Returns whether any piece found one.
+fn Join.spread(j: Join, pack: [u64], n: u64, threads: u64, again: bool) -> bool needs { std.tasks.Tasks } {
+    if threads <= 1 { return if again { j.repeats(0, n) } else { j.insert(pack, 0, n) } }
+    let all = std.tasks.for_n_bounded<bool>(n / 65536 + 1, threads) { p =>
+        let from = p * 65536
+        let to = std.num.min(n, from + 65536)
+        if again { j.repeats(from, to) } else { j.insert(pack, from, to) }
+    }
+    let any = false
+    for x in all { any = any || x }
+    any
+}
+
+/// The packed keys of the rows from `at` on.
+@overflow(wrap)
+fn pack_vals(mut out: [u64], vals: [Vec<i64>], at: u64, lo: [i64], span: [u64]) {
+    for k in 0..lo.len() {
+        let v = vals[k].view_of()[at..at + out.len()]
+        for i in 0..out.len() {
+            let x = (v[i] - lo[k]).to_u64()
+            out[i] = if x < span[k] && out[i] != NONE { out[i] * span[k] + x } else { NONE }
+        }
+    }
+}
+
+/// A join with all rows of a table whose key is the row number plus `lo`.
+pub fn serial(rel: u64, lo: i64, rows: u64) -> Join {
+    Join { rels: [rel], ids: [], lo: [lo], span: [rows], total: rows, shape: .Serial, unique: true, rows: true, heads: [], next: [], keys: [], seen: [] }
+}
+
+/// The values as a set, unless it would take too much memory.
+pub fn set_of(vals: [i64]) -> Option<Set> {
+    let lo = HIGH
+    let hi = LOW
+    for x in vals { if x != NULL { lo = std.num.min(lo, x); hi = std.num.max(hi, x) } }
+    if lo > hi { return .Some(Set { lo: 0, words: [] }) }
+    if hi.to_f64() - lo.to_f64() > 4.0e9 { return .None }
+    let words: Vec<u64> = Vec.filled((hi - lo).to_u64() / 64 + 1, 0)
+    for x in vals {
+        if x != NULL {
+            let k = (x - lo).to_u64()
+            words[k >> 6] = words[k >> 6] | (1u64 << (k & 63))
+        }
+    }
+    .Some(Set { lo, words: move words })
+}
+
+/// Links tuples to their keys. Returns whether a key came twice, unless hashed.
+fn Join.insert(j: Join, pack: [u64], from: u64, to: u64) -> bool {
+    let twice = false
+    let mask = j.heads.len() - 1
+    for t in from..to {
+        let k = pack[t]
+        if k == NONE { continue }
+        if j.shape is .Direct {
+            if j.rows {
+                j.heads[k].store(j.ids[0][t] + 1, RELAXED)
+                continue
+            }
+            let old = j.heads[k].swap(t.to_u32() + 1, RELAXED)
+            if old != 0 {
+                twice = true
+                j.next[t].store(old, RELAXED)
+            }
+        } else {
+            if j.seen.len() > 0 { let _ = j.seen[k >> 6].fetch_or(1u64 << (k & 63), RELAXED) }
+            j.next[t].store(j.heads[mix(k) & mask].swap(t.to_u32() + 1, RELAXED), RELAXED)
+        }
+    }
+    twice
+}
+
+fn Join.repeats(j: Join, from: u64, to: u64) -> bool {
+    for t in from..to { if j.keys[t] != NONE && j.walk(j.next[t].load(RELAXED), j.keys[t]) != 0 { return true } }
+    false
+}
+
+/// Groups the rows of a pipeline. The groups come in chunks of columns, with the size of each.
+pub fn group(db: Db, q: Prog, own: [Vec<i64>], pipe: Pipe, move g0: GroupBy) -> Vec<(u64, Vec<Vec<i64>>)> needs { std.tasks.Tasks } fails { Fail } {
+    let spec: Spec = .Group(move g0)
+    let parts: Vec<Groups> = []
+    let rows: u64 = 0
+    for s in move run(db, q, own, pipe, spec)? {
+        rows += s.groups.rows
+        parts.push(std.mem.replace(mut s.groups, Groups { slots: [], at: [], pack: [] }))
+    }
+    let .Group(g) = spec else { return [] }
+    for a in g.aggs {
+        if a.f is .Sum && !(a.ty is .Dbl) {
+            let x = q.nodes[a.arg]
+            let most = std.f64.max(x.hi.to_f64(), 0.0 - x.lo.to_f64())
+            if most * rows.to_f64() > FIT && !a.safe { fail Fail { msg: "a sum may not fit into 18 digits" } }
+        }
+    }
+    let total: u64 = 0
+    for p in parts { total += p.n }
+    let out: Vec<(u64, Vec<Vec<i64>>)> = []
+    if parts.len() == 1 || total < 20000 {
+        let all = parts.pop() catch { _ => return [] }
+        for p in parts { for x in 0..p.n { all.merge(g, p, x) } }
+        let n = all.n
+        out.push((n, (move all).finish(g, q)))
+        return out
+    }
+    // Direct groups are split by ranges of keys, others by hash.
+    let pieces: u64 = 64
+    let size = if g.direct { g.total / pieces + 1 } else { 0 }
+    let lists = std.tasks.for_n_bounded<Vec<Vec<u32>>>(parts.len(), db.threads) { i => split(parts[i], pieces, size) }
+    std.tasks.for_n_bounded<(u64, Vec<Vec<i64>>)>(pieces, db.threads) { k =>
+        let all = g.start(k * size, size)
+        for i in 0..parts.len() { for x in lists[i][k] { all.merge(g, parts[i], x.to_u64()) } }
+        let n = all.n
+        (n, (move all).finish(g, q))
+    }
+}
+
+/// The groups of each of `p` parts: by ranges of `size` keys, or by hash if it is 0.
+fn split(s: Groups, p: u64, size: u64) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.from_fn(p) { _ => Vec.with_capacity<u32>(s.n / p + s.n / p / 4 + 8) }
+    if size > 0 {
+        for i in 0..s.n { out[s.keys[i] / size].push(i.to_u32()) }
+    } else {
+        for i in 0..s.n { out[(mix(s.keys[i]) >> 40) & (p - 1)].push(i.to_u32()) }
+    }
+    out
+}

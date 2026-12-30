@@ -1,0 +1,451 @@
+/// COPY: a CSV file into typed columns. Threads parse pieces of the file, then each column is put
+/// together from its pieces in the narrowest type that fits.
+namespace duck
+
+/// Text columns of up to this many different values get a dictionary.
+const DICT_MAX: u64 = 65535
+const SAMPLE: u64 = 2000
+
+/// A set of strings that numbers them in the order they come.
+struct Words {
+    slots: Vec<u32>
+    text: Text
+    hashes: Vec<u64>
+}
+
+fn Words.new() -> Words {
+    Words { slots: Vec.filled(256, 0), text: Text { bytes: [], at: [0], sorted: false }, hashes: [] }
+}
+
+@overflow(wrap)
+pub fn hash_bytes(s: [u8]) -> u64 {
+    let h: u64 = s.len() * 0x9e37_79b9_7f4a_7c15
+    let i: u64 = 0
+    while i + 8 <= s.len() {
+        h = (h ^ std.bytes.load_u64_le(s, i)) * 0xff51_afd7_ed55_8ccd
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    let last: u64 = 0
+    while i < s.len() {
+        last = (last << 8) | s[i].to_u64()
+        i += 1
+    }
+    h = (h ^ last) * 0xff51_afd7_ed55_8ccd
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+fn Words.put(mut w: Words, s: [u8]) -> u64 {
+    let h = hash_bytes(s)
+    let mask = w.slots.len() - 1
+    let i = h & mask
+    loop {
+        let got = w.slots[i].to_u64()
+        if got == 0 { break }
+        if w.hashes[got - 1] == h && w.text.get(got - 1).eq(s) { return got - 1 }
+        i = (i + 1) & mask
+    }
+    let id = w.hashes.len()
+    w.slots[i] = (id + 1).to_u32()
+    w.hashes.push(h)
+    add_bytes(mut w.text.bytes, s)
+    w.text.at.push(w.text.bytes.len().to_u32())
+    if (id + 1) * 2 > w.slots.len() {
+        let size = w.slots.len() * 2
+        w.slots = Vec.filled(size, 0)
+        for k in 0..w.hashes.len() {
+            let j = w.hashes[k] & (size - 1)
+            while w.slots[j] != 0 { j = (j + 1) & (size - 1) }
+            w.slots[j] = (k + 1).to_u32()
+        }
+    }
+    id
+}
+
+pub fn add_bytes(mut to: Vec<u8>, s: [u8]) {
+    let at = to.len()
+    to.resize_u8(at + s.len(), 0)
+    to.copy_from_slice(at, s, 0, s.len())
+}
+
+/// The numbers that sort the strings of a set, and the sorted store.
+fn Words.sorted(w: Words) -> (Vec<u32>, Text) {
+    let order: Vec<u64> = Vec.from_fn(w.hashes.len()) { i => i }
+    order.sort_unstable_by { a, b => std.bytes.cmp(w.text.get(a), w.text.get(b)) }
+    let rank: Vec<u32> = Vec.filled(order.len(), 0)
+    let text = Text { bytes: Vec.with_capacity(w.text.bytes.len()), at: [0], sorted: true }
+    for i in 0..order.len() {
+        rank[order[i]] = i.to_u32()
+        add_bytes(mut text.bytes, w.text.get(order[i]))
+        text.at.push(text.bytes.len().to_u32())
+    }
+    (rank, text)
+}
+
+/// One column of one piece of the file.
+struct Piece {
+    /// Numbers, in `big` from the first that does not fit into 32 bits.
+    small: Vec<i32> = []
+    big: Vec<i64> = []
+    lo: i64 = std.i64.MAX
+    hi: i64 = std.i64.MIN
+    /// Text: dictionary codes, or the strings themselves once `raw`.
+    raw: bool = false
+    codes: Vec<u16> = []
+    words: Words
+    text: Text
+}
+
+struct Part {
+    rows: u64
+    cols: Vec<Piece>
+    /// The byte where parsing failed, and why.
+    bad: Option<(u64, str)>
+}
+
+@derive(Copy)
+enum Kind { Num(u64), Day, Txt }
+
+@inline(always)
+@overflow(wrap)
+fn digit(c: u8) -> i64 { (c - '0').to_i64() }
+
+/// A number with `scale` digits after the point, and where it ends. `at` 0 means failure.
+@inline(always)
+@overflow(wrap)
+fn read_num(d: [u8], from: u64, scale: u64) -> (i64, u64) {
+    let i = from
+    let n = d.len()
+    let neg = i < n && d[i] == '-'
+    if neg { i += 1 }
+    let v: i64 = 0
+    let first = i
+    while i < n && digit(d[i]).to_u64() < 10 {
+        v = v * 10 + digit(d[i])
+        i += 1
+    }
+    let digits = i - first
+    let left = scale
+    if i < n && d[i] == '.' {
+        i += 1
+        while i < n && digit(d[i]).to_u64() < 10 {
+            if left == 0 { return (0, 0) }
+            v = v * 10 + digit(d[i])
+            left -= 1
+            i += 1
+        }
+    }
+    if digits == 0 || digits + scale > 18 { return (0, 0) }
+    while left > 0 {
+        v = v * 10
+        left -= 1
+    }
+    (if neg { 0 - v } else { v }, i)
+}
+
+@inline(always)
+@overflow(wrap)
+fn read_day(d: [u8], i: u64) -> (i64, u64) {
+    if i + 10 > d.len() { return (0, 0) }
+    let s = d[i..i + 10]
+    if s[4] != '-' || s[7] != '-' { return (0, 0) }
+    let y = digit(s[0]) * 1000 + digit(s[1]) * 100 + digit(s[2]) * 10 + digit(s[3])
+    let m = digit(s[5]) * 10 + digit(s[6])
+    let day = digit(s[8]) * 10 + digit(s[9])
+    if m < 1 || m > 12 || day < 1 || day > 31 { return (0, 0) }
+    (days_of(y, m, day), i + 10)
+}
+
+@inline
+fn Piece.number(mut p: Piece, v: i64) {
+    if v < p.lo { p.lo = v }
+    if v > p.hi { p.hi = v }
+    if p.big.len() == 0 && v.to_i32().to_i64() == v {
+        p.small.push(v.to_i32())
+    } else {
+        p.number_big(v)
+    }
+}
+
+@cold
+fn Piece.number_big(mut p: Piece, v: i64) {
+    if p.big.len() == 0 {
+        for x in p.small { p.big.push(x.to_i64()) }
+        p.small = []
+    }
+    p.big.push(v)
+}
+
+@inline
+fn Piece.string(mut p: Piece, s: [u8]) {
+    if p.raw {
+        add_bytes(mut p.text.bytes, s)
+        p.text.at.push(p.text.bytes.len().to_u32())
+        return
+    }
+    p.codes.push(p.words.put(s).to_u16())
+    let n = p.codes.len()
+    let words = p.words.hashes.len()
+    if words > DICT_MAX || (n == SAMPLE && words > SAMPLE / 2) { p.give_up() }
+}
+
+/// Too many different values: writes the strings out.
+@cold
+fn Piece.give_up(mut p: Piece) {
+    for code in p.codes {
+        add_bytes(mut p.text.bytes, p.words.text.get(code.to_u64()))
+        p.text.at.push(p.text.bytes.len().to_u32())
+    }
+    p.raw = true
+    p.codes = []
+    p.words = Words.new()
+}
+
+fn parse_part(d: [u8], from: u64, to: u64, kinds: [Kind], delim: u8) -> Part {
+    let cols: Vec<Piece> = Vec.from_fn(kinds.len()) { _ =>
+        Piece { words: Words.new(), text: Text { bytes: [], at: [0], sorted: false } }
+    }
+    let rows: u64 = 0
+    let i = from
+    let last = kinds.len() - 1
+    let part = d[0..to]
+    while i < to {
+        for c in 0..kinds.len() {
+            let stop: u8 = if c == last { '\n' } else { delim }
+            let at = i
+            match kinds[c] {
+                .Num(scale) => {
+                    let (v, end) = read_num(part, i, scale)
+                    if end == 0 { return Part { rows, cols: move cols, bad: .Some((at, "not a number")) } }
+                    cols[c].number(v)
+                    i = end
+                }
+                .Day => {
+                    let (v, end) = read_day(part, i)
+                    if end == 0 { return Part { rows, cols: move cols, bad: .Some((at, "not a date")) } }
+                    cols[c].number(v)
+                    i = end
+                }
+                .Txt => {
+                    if part[i] == '"' {
+                        let end = read_quoted(part, i, mut cols[c])
+                        if end == 0 { return Part { rows, cols: move cols, bad: .Some((at, "a quoted field that does not end on its line")) } }
+                        i = end
+                    } else {
+                        let end = std.bytes.find_byte(part, i, to, stop)
+                        let cut = if c == last && end > i && part[end - 1] == '\r' { end - 1 } else { end }
+                        if cut == i { return Part { rows, cols: move cols, bad: .Some((at, "NULL, which stored tables do not support")) } }
+                        cols[c].string(part[i..cut])
+                        i = end
+                    }
+                }
+            }
+            if c == last && i < to && part[i] == '\r' { i += 1 }
+            if i < to {
+                if part[i] != stop { return Part { rows, cols: move cols, bad: .Some((i, "a field of the wrong type, or the wrong number of fields")) } }
+                i += 1
+            } else if c != last {
+                return Part { rows, cols: move cols, bad: .Some((at, "too few fields")) }
+            }
+        }
+        rows += 1
+    }
+    // A row with too few fields can hide its newline in a text field.
+    let lines: u64 = 0
+    for k in from..to { lines += if part[k] == '\n' { 1 } else { 0 } }
+    if to > from && part[to - 1] != '\n' { lines += 1 }
+    if lines != rows { return Part { rows, cols: move cols, bad: .Some((from, "rows with too few fields after this byte")) } }
+    Part { rows, cols: move cols, bad: .None }
+}
+
+fn read_quoted(d: [u8], from: u64, mut p: Piece) -> u64 {
+    let start = from + 1
+    let end = std.bytes.find_byte(d, start, d.len(), '"')
+    if end >= d.len() { return 0 }
+    if end + 1 >= d.len() || d[end + 1] != '"' {
+        p.string(d[start..end])
+        return end + 1
+    }
+    let s: Vec<u8> = []
+    let i = start
+    while i < d.len() {
+        if d[i] == '"' {
+            if i + 1 >= d.len() || d[i + 1] != '"' {
+                p.string(s.view_of())
+                return i + 1
+            }
+            i += 1
+        }
+        s.push(d[i])
+        i += 1
+    }
+    0
+}
+
+/// Copies the numbers of all pieces into one column.
+fn narrow<T: Num>(parts: [Part], c: u64, rows: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(rows)
+    for p in parts {
+        let col = p.cols[c]
+        if col.big.len() > 0 {
+            for x in col.big { out.push(T.cut(x)) }
+        } else {
+            for x in col.small { out.push(T.cut(x.to_i64())) }
+        }
+    }
+    out
+}
+
+/// Numbers in the narrowest type.
+pub fn pack(v: Vec<i64>, lo: i64, hi: i64) -> Data {
+    if lo >= 0 && hi < 256 { return .U8([x.to_u8() for x in v]) }
+    if lo >= -32768 && hi < 32768 { return .I16([x.to_i16() for x in v]) }
+    if lo >= -2147483648 && hi < 2147483648 { return .I32([x.to_i32() for x in v]) }
+    .I64(v.clone())
+}
+
+struct Built { data: Data, text: Option<Text>, lo: i64, hi: i64, unique: bool, serial: bool }
+
+fn build_numbers(parts: [Part], c: u64, rows: u64) -> Built {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    for p in parts {
+        lo = std.num.min(lo, p.cols[c].lo)
+        hi = std.num.max(hi, p.cols[c].hi)
+    }
+    if rows == 0 { return Built { data: .U8([]), text: .None, lo: 0, hi: 0, unique: true, serial: false } }
+    let before = lo - 1
+    let unique = true
+    for p in parts {
+        let col = p.cols[c]
+        for x in col.small {
+            if x.to_i64() <= before { unique = false; break }
+            before = x.to_i64()
+        }
+        for x in col.big {
+            if x <= before { unique = false; break }
+            before = x
+        }
+        if !unique { break }
+    }
+    let data: Data = if lo >= 0 && hi < 256 {
+        .U8(narrow<u8>(parts, c, rows))
+    } else if lo >= -32768 && hi < 32768 {
+        .I16(narrow<i16>(parts, c, rows))
+    } else if lo >= -2147483648 && hi < 2147483648 {
+        .I32(narrow<i32>(parts, c, rows))
+    } else {
+        .I64(narrow<i64>(parts, c, rows))
+    }
+    Built { data: move data, text: .None, lo, hi, unique, serial: unique && (hi - lo).to_u64() == rows - 1 }
+}
+
+/// The end of the strings of a piece, one after the other, whether it has a dictionary or not.
+fn add_strings(mut out: Text, p: Piece) {
+    if p.raw {
+        let base = out.bytes.len()
+        add_bytes(mut out.bytes, p.text.bytes.view_of())
+        for i in 1..p.text.at.len() { out.at.push((base + p.text.at[i].to_u64()).to_u32()) }
+    } else {
+        for code in p.codes {
+            add_bytes(mut out.bytes, p.words.text.get(code.to_u64()))
+            out.at.push(out.bytes.len().to_u32())
+        }
+    }
+}
+
+fn build_text(parts: [Part], c: u64, rows: u64) -> Built {
+    let raw = false
+    let all = Words.new()
+    let maps: Vec<Vec<u32>> = []
+    for p in parts {
+        let col = p.cols[c]
+        if col.raw { raw = true; break }
+        let map: Vec<u32> = []
+        for i in 0..col.words.hashes.len() { map.push(all.put(col.words.text.get(i)).to_u32()) }
+        maps.push(move map)
+        if all.hashes.len() > DICT_MAX { raw = true; break }
+    }
+    if !raw {
+        let (rank, text) = all.sorted()
+        let codes: Vec<i64> = Vec.with_capacity(rows)
+        for k in 0..parts.len() {
+            let map: Vec<i64> = [rank[m.to_u64()].to_i64() for m in maps[k]]
+            for code in parts[k].cols[c].codes { codes.push(map[code.to_u64()]) }
+        }
+        let hi = if text.len() == 0 { 0 } else { text.len().to_i64() - 1 }
+        return Built { data: pack(codes, 0, hi), text: .Some(move text), lo: 0, hi, unique: text_unique(rows, hi), serial: false }
+    }
+    let bytes: u64 = 0
+    for p in parts { bytes += p.cols[c].text.bytes.len() }
+    let text = Text { bytes: Vec.with_capacity(bytes), at: Vec.with_capacity(rows + 1), sorted: false }
+    text.at.push(0)
+    for p in parts { add_strings(mut text, p.cols[c]) }
+    Built { data: .Row, text: .Some(move text), lo: 0, hi: rows.to_i64() - 1, unique: false, serial: false }
+}
+
+fn text_unique(rows: u64, hi: i64) -> bool { rows == hi.to_u64() + 1 }
+
+/// Reads a CSV file into an empty table. Returns its number of rows.
+pub fn load_csv(mut db: Db, t: u64, path: str, header: bool, delim: u8) -> u64 needs { std.os.Libc, std.tasks.Tasks } fails { Fail } {
+    if db.tables[t].rows > 0 { fail Fail { msg: "COPY into a table that already has rows is not supported" } }
+    let map = std.os.mmap_ro(path) catch { _ => fail Fail { msg: "cannot read $path" } }
+    let done = read_all(mut db, t, map.view_of(), header, delim)
+    try map.close()
+    match done {
+        .Ok(n) => n
+        .Err(e) => fail Fail { msg: "$path: ${e.msg}" }
+    }
+}
+
+fn read_all(mut db: Db, t: u64, d: [u8], header: bool, delim: u8) -> Result<u64, Fail> needs { std.tasks.Tasks } {
+    let kinds: Vec<Kind> = []
+    for col in db.tables[t].cols {
+        kinds.push(match col.ty {
+            .Dec(s) => Kind.Num(s)
+            .Date => Kind.Day
+            .Str(_) => Kind.Txt
+            _ => Kind.Num(0)
+        })
+    }
+    let start: u64 = if header { std.num.min(std.bytes.find_byte(d, 0, d.len(), '\n') + 1, d.len()) } else { 0 }
+    let threads = db.threads
+    let pieces = std.num.max(1, std.num.min(threads * 8, (d.len() - start) / 65536))
+    let cuts: Vec<u64> = [start]
+    for i in 1..pieces {
+        let at = start + (d.len() - start) / pieces * i
+        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
+        cuts.push(std.num.max(cuts[i - 1], std.num.min(nl + 1, d.len())))
+    }
+    cuts.push(d.len())
+    let ks = kinds.view_of()
+    let cs = cuts.view_of()
+    let parts = std.tasks.for_n_bounded<Part>(pieces, threads) { i => parse_part(d, cs[i], cs[i + 1], ks, delim) }
+    let rows: u64 = 0
+    for p in parts {
+        if p.bad is .Some((at, why)) { return .Err(Fail { msg: "$why, at byte $at" }) }
+        rows += p.rows
+    }
+    for c in 0..kinds.len() {
+        let bytes: u64 = 0
+        for p in parts { bytes += p.cols[c].text.bytes.len() + p.cols[c].words.text.bytes.len() }
+        if bytes >= 0xffff_ffff || rows >= 0xffff_ffff { return .Err(Fail { msg: "a column of 4 GB of text or 4 billion rows is too large" }) }
+    }
+    let view = parts.view_of()
+    let cols = std.tasks.for_n_bounded<Built>(kinds.len(), threads) { c =>
+        if ks[c] is .Txt { build_text(view, c, rows) } else { build_numbers(view, c, rows) }
+    }
+    let c: u64 = 0
+    for b in move cols {
+        let ty = db.tables[t].cols[c].ty
+        if b.text is .Some(_) { ty = .Str(db.texts.len()) }
+        let Built { data, text, lo, hi, unique, serial } = b
+        if move text is .Some(x) { db.texts.push(move x) }
+        let name = db.tables[t].cols[c].name.clone()
+        db.tables[t].cols[c] = Column { name: move name, ty, data: move data, lo, hi, unique, serial }
+        c += 1
+    }
+    db.tables[t].rows = rows
+    .Ok(rows)
+}

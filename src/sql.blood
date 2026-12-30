@@ -1,0 +1,637 @@
+/// SQL text into statements. Expressions and SELECTs live in arenas and name each other by index,
+/// so that the planner can rewrite them without copying trees.
+namespace duck
+
+@derive(Copy, Eq)
+pub enum Cmp { Eq, Ne, Lt, Le, Gt, Ge }
+
+@derive(Copy, Eq)
+pub enum Math { Add, Sub, Mul, Div }
+
+@derive(Copy, Eq)
+pub enum Fun {
+    Count
+    Sum
+    Avg
+    Min
+    Max
+    /// The value of some row of the group.
+    Any
+}
+
+pub enum Ex {
+    /// A number and its scale.
+    Num(i64, u64)
+    Text(str)
+    Day(i64)
+    Null
+    /// Qualifier, or "", and name.
+    Name(str, str)
+    Star
+    Op(Math, u64, u64)
+    Test(Cmp, u64, u64)
+    And(u64, u64)
+    Or(u64, u64)
+    Not(u64)
+    In(u64, Vec<u64>)
+    InSelect(u64, u64)
+    Exists(u64)
+    Scalar(u64)
+    Like(u64, str)
+    /// Condition, then, else; chained for more branches.
+    Case(u64, u64, u64)
+    /// Function, argument, DISTINCT.
+    Agg(Fun, u64, bool)
+    Year(u64)
+    Substr(u64, u64, u64)
+}
+
+pub struct From {
+    table: str = ""
+    /// A SELECT, when there is no table name.
+    select: Option<u64> = .None
+    alias: str
+    names: Vec<str> = []
+    /// LEFT JOIN with this condition.
+    left: Option<u64> = .None
+}
+
+pub struct Select {
+    items: Vec<(u64, str)> = []
+    from: Vec<From> = []
+    /// The conjuncts of WHERE and of inner joins.
+    cond: Vec<u64> = []
+    group: Vec<u64> = []
+    having: Vec<u64> = []
+    /// Expression and DESC.
+    order: Vec<(u64, bool)> = []
+    limit: Option<u64> = .None
+    distinct: bool = false
+}
+
+pub struct Ast {
+    ex: Vec<Ex> = []
+    selects: Vec<Select> = []
+}
+
+pub fn Ast.add(mut a: Ast, move e: Ex) -> u64 {
+    a.ex.push(move e)
+    a.ex.len() - 1
+}
+
+pub enum Stmt {
+    Create { name: str, cols: Vec<(str, Ty)> }
+    Copy { table: str, path: str, header: bool, delim: u8 }
+    /// The bytes of the script that it is.
+    Select { ast: Ast, root: u64, from: u64, to: u64 }
+}
+
+@derive(Copy, Eq)
+enum Tok { Word, Quoted, Num, Text, Sign, End }
+
+struct Token { kind: Tok, text: str, at: u64 }
+
+struct Parser {
+    toks: Vec<Token>
+    i: u64 = 0
+    ast: Ast = Ast {}
+    with: Vec<(str, u64)> = []
+    depth: u64 = 0
+}
+
+fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn piece(s: [u8]) -> str { std.text.from_utf8_lossy(s) }
+
+fn lex(s: [u8]) -> Vec<Token> fails { Fail } {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s[i]
+        let at = i
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '-' && i + 1 < n && s[i + 1] == '-' {
+            i = std.bytes.find_byte(s, i, n, '\n')
+        } else if is_digit(c) || (c == '.' && i + 1 < n && is_digit(s[i + 1])) {
+            while i < n && (is_digit(s[i]) || s[i] == '.') { i += 1 }
+            out.push(Token { kind: .Num, text: piece(s[at..i]), at })
+        } else if is_word(c) {
+            while i < n && is_word(s[i]) { i += 1 }
+            let low: Vec<u8> = [if x >= 'A' && x <= 'Z' { x + 32 } else { x } for x in s[at..i]]
+            out.push(Token { kind: .Word, text: piece(low.view_of()), at })
+        } else if c == '\'' || c == '"' {
+            let v: Vec<u8> = []
+            i += 1
+            loop {
+                if i >= n { fail Fail { msg: "a quote at byte $at does not end" } }
+                if s[i] == c {
+                    if i + 1 < n && s[i + 1] == c { i += 1 } else { break }
+                }
+                v.push(s[i])
+                i += 1
+            }
+            i += 1
+            let kind: Tok = if c == '"' { .Quoted } else { .Text }
+            out.push(Token { kind, text: piece(v.view_of()), at })
+        } else {
+            let two = i + 1 < n && ((c == '<' && (s[i + 1] == '>' || s[i + 1] == '=')) || (c == '>' && s[i + 1] == '=')
+                || (c == '!' && s[i + 1] == '='))
+            i += if two { 2 } else { 1 }
+            out.push(Token { kind: .Sign, text: piece(s[at..i]), at })
+        }
+    }
+    out.push(Token { kind: .End, text: "", at: n })
+    out
+}
+
+fn Parser.bad(p: Parser, want: str) -> Fail {
+    let t = p.toks[p.i]
+    if t.kind is .End { return Fail { msg: "expected $want, but the statement ends" } }
+    Fail { msg: "expected $want, not \"${t.text}\", at byte ${t.at}" }
+}
+
+fn Parser.sees(p: Parser, s: str) -> bool { p.sees_at(0, s) }
+
+fn Parser.sees_at(p: Parser, ahead: u64, s: str) -> bool {
+    let i = p.i + ahead
+    i < p.toks.len() && (p.toks[i].kind is .Word | .Sign) && p.toks[i].text == s
+}
+
+fn Parser.take(mut p: Parser, s: str) -> bool {
+    let yes = p.sees(s)
+    if yes { p.i += 1 }
+    yes
+}
+
+fn Parser.need(mut p: Parser, s: str) fails { Fail } {
+    if !p.take(s) { fail p.bad("\"$s\"") }
+}
+
+const RESERVED: [str; 28] = [
+    "select", "from", "where", "group", "having", "order", "limit", "on", "left", "right", "full", "inner", "outer", "join",
+    "cross", "union", "except", "intersect", "and", "or", "not", "as", "when", "then", "else", "end", "asc", "desc",
+]
+
+fn Parser.sees_name(p: Parser) -> bool {
+    let t = p.toks[p.i]
+    if t.kind is .Quoted { return true }
+    if !(t.kind is .Word) { return false }
+    for r in RESERVED { if r == t.text { return false } }
+    true
+}
+
+fn Parser.name(mut p: Parser) -> str fails { Fail } {
+    if !p.sees_name() { fail p.bad("a name") }
+    p.i += 1
+    p.toks[p.i - 1].text.clone()
+}
+
+fn Parser.string(mut p: Parser) -> str fails { Fail } {
+    if !(p.toks[p.i].kind is .Text) { fail p.bad("a string") }
+    p.i += 1
+    p.toks[p.i - 1].text.clone()
+}
+
+fn Parser.count(mut p: Parser) -> u64 fails { Fail } {
+    if !(p.toks[p.i].kind is .Num) { fail p.bad("a whole number") }
+    let v = std.num.parse_u64(p.toks[p.i].text) catch { _ => fail p.bad("a whole number") }
+    p.i += 1
+    v
+}
+
+pub fn parse_day(s: str) -> i64 fails { Fail } {
+    let (v, end) = read_day(s, 0)
+    if end == 0 || end != s.len() { fail Fail { msg: "\"$s\" is not a date" } }
+    v
+}
+
+/// A number and its scale.
+fn number(s: [u8]) -> Option<(i64, u64)> {
+    let dot = std.bytes.find_byte(s, 0, s.len(), '.')
+    let scale = if dot < s.len() { s.len() - dot - 1 } else { 0 }
+    let (v, end) = if dot == 0 { read_num(s, 1, 0) } else { read_num(s, 0, scale) }
+    if end == s.len() { .Some((v, scale)) } else { .None }
+}
+
+/// All statements of a script.
+pub fn parse(sql: [u8]) -> Vec<Stmt> fails { Fail } {
+    let p = Parser { toks: lex(sql)? }
+    let out: Vec<Stmt> = []
+    while !(p.toks[p.i].kind is .End) {
+        if p.take(";") { continue }
+        if p.sees("create") {
+            out.push(p.create()?)
+        } else if p.sees("copy") {
+            out.push(p.load()?)
+        } else if p.sees("select") || p.sees("with") {
+            let from = p.toks[p.i].at
+            let root = p.query()?
+            p.with = []
+            out.push(.Select { ast: std.mem.replace(mut p.ast, Ast {}), root, from, to: p.toks[p.i].at })
+        } else {
+            fail p.bad("CREATE TABLE, COPY or SELECT")
+        }
+        if !(p.toks[p.i].kind is .End) { p.need(";")? }
+    }
+    out
+}
+
+fn Parser.create(mut p: Parser) -> Stmt fails { Fail } {
+    p.need("create")?
+    p.need("table")?
+    let name = p.name()?
+    p.need("(")?
+    let cols: Vec<(str, Ty)> = []
+    loop {
+        let col = p.name()?
+        let kind = p.name()?
+        let ty: Ty = if kind == "bigint" || kind == "integer" || kind == "int" || kind == "smallint" || kind == "tinyint" {
+            .Int
+        } else if kind == "date" {
+            .Date
+        } else if kind == "varchar" || kind == "text" || kind == "char" {
+            if p.take("(") {
+                let _ = p.count()?
+                p.need(")")?
+            }
+            .Str(0)
+        } else if kind == "decimal" || kind == "numeric" {
+            p.need("(")?
+            let width = p.count()?
+            let scale: u64 = 0
+            if p.take(",") { scale = p.count()? }
+            p.need(")")?
+            if width > 18 || scale > width { fail Fail { msg: "DECIMAL supports up to 18 digits" } }
+            .Dec(scale)
+        } else {
+            fail Fail { msg: "the type \"$kind\" is not supported" }
+        }
+        if p.take("not") { p.need("null")? }
+        cols.push((move col, ty))
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    .Create { name: move name, cols: move cols }
+}
+
+fn Parser.load(mut p: Parser) -> Stmt fails { Fail } {
+    p.need("copy")?
+    let table = p.name()?
+    p.need("from")?
+    let path = p.string()?
+    let header = false
+    let delim: u8 = ','
+    if p.take("(") {
+        loop {
+            if p.take("header") {
+                header = true
+            } else if p.take("delimiter") {
+                let s = p.string()?
+                if s.len() != 1 { fail Fail { msg: "DELIMITER must be one byte" } }
+                delim = s.byte(0)
+            } else {
+                fail p.bad("HEADER or DELIMITER")
+            }
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+    }
+    .Copy { table: move table, path: move path, header, delim }
+}
+
+/// WITH and SELECT.
+fn Parser.query(mut p: Parser) -> u64 fails { Fail } {
+    let known = p.with.len()
+    if p.take("with") {
+        if p.sees("recursive") { fail Fail { msg: "WITH RECURSIVE is not supported" } }
+        loop {
+            let name = p.name()?
+            p.need("as")?
+            p.need("(")?
+            let s = p.query()?
+            p.need(")")?
+            p.with.push((move name, s))
+            if !p.take(",") { break }
+        }
+    }
+    let s = p.select()?
+    p.with.truncate(known)
+    s
+}
+
+fn Parser.select(mut p: Parser) -> u64 fails { Fail } {
+    p.need("select")?
+    let s = Select { distinct: p.take("distinct") }
+    loop {
+        if p.take("*") {
+            s.items.push((p.ast.add(.Star), "*"))
+        } else {
+            let from = p.i
+            let e = p.expr()?
+            let name = if p.take("as") || p.sees_name() { p.name()? } else { p.title(from, e) }
+            s.items.push((e, move name))
+        }
+        if !p.take(",") { break }
+    }
+    if p.take("from") { p.from(mut s)? }
+    if p.take("where") {
+        let e = p.expr()?
+        s.cond.push(e)
+    }
+    if p.take("group") {
+        p.need("by")?
+        loop {
+            s.group.push(p.expr()?)
+            if !p.take(",") { break }
+        }
+    }
+    if p.take("having") { s.having.push(p.expr()?) }
+    if p.take("order") {
+        p.need("by")?
+        loop {
+            let e = p.expr()?
+            let down = p.take("desc")
+            if !down { let _ = p.take("asc") }
+            s.order.push((e, down))
+            if !p.take(",") { break }
+        }
+    }
+    if p.take("limit") { s.limit = .Some(p.count()?) }
+    p.ast.selects.push(move s)
+    p.ast.selects.len() - 1
+}
+
+/// The heading of a column without a name: the name of a column, or the text.
+fn Parser.title(p: Parser, from: u64, e: u64) -> str {
+    if p.ast.ex[e] is .Name(_, name) { return name.clone() }
+    let s = ""
+    for i in from..p.i { s.push(p.toks[i].text) }
+    s
+}
+
+fn Parser.from(mut p: Parser, mut s: Select) fails { Fail } {
+    loop {
+        s.from.push(p.source()?)
+        loop {
+            let left = p.take("left")
+            if left { let _ = p.take("outer") } else { let _ = p.take("inner") }
+            if !p.sees("join") {
+                if left || p.sees("cross") || p.sees("right") || p.sees("full") { fail p.bad("JOIN or LEFT JOIN") }
+                break
+            }
+            p.need("join")?
+            let f = p.source()?
+            p.need("on")?
+            let on = p.expr()?
+            if left { f.left = .Some(on) } else { s.cond.push(on) }
+            s.from.push(move f)
+        }
+        if !p.take(",") { break }
+    }
+}
+
+fn Parser.source(mut p: Parser) -> From fails { Fail } {
+    let f = From { alias: "" }
+    if p.take("(") {
+        f.select = .Some(p.query()?)
+        p.need(")")?
+    } else {
+        f.table = p.name()?
+        f.alias = f.table.clone()
+        let i = p.with.len()
+        while i > 0 {
+            i -= 1
+            if p.with[i].0 == f.table { f.select = .Some(p.with[i].1); break }
+        }
+    }
+    if p.take("as") || p.sees_name() { f.alias = p.name()? }
+    if p.take("(") {
+        loop {
+            f.names.push(p.name()?)
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+    }
+    f
+}
+
+fn Parser.expr(mut p: Parser) -> u64 fails { Fail } {
+    p.depth += 1
+    if p.depth > 200 { fail Fail { msg: "the expression is nested too deeply" } }
+    let a = p.all()?
+    while p.take("or") {
+        let b = p.all()?
+        a = p.ast.add(.Or(a, b))
+    }
+    p.depth -= 1
+    a
+}
+
+fn Parser.all(mut p: Parser) -> u64 fails { Fail } {
+    let a = p.inverse()?
+    while p.take("and") {
+        let b = p.inverse()?
+        a = p.ast.add(.And(a, b))
+    }
+    a
+}
+
+fn Parser.inverse(mut p: Parser) -> u64 fails { Fail } {
+    let flip = false
+    while p.take("not") { flip = !flip }
+    let a = p.test()?
+    if flip { p.ast.add(.Not(a)) } else { a }
+}
+
+fn Parser.compare(mut p: Parser) -> Option<Cmp> {
+    let c: Cmp = if p.take("=") { .Eq } else if p.take("<>") || p.take("!=") { .Ne } else if p.take("<=") { .Le } else if p.take(">=") {
+        .Ge
+    } else if p.take("<") { .Lt } else if p.take(">") { .Gt } else { return .None }
+    .Some(c)
+}
+
+fn Parser.test(mut p: Parser) -> u64 fails { Fail } {
+    let a = p.sum()?
+    if p.compare() is .Some(c) {
+        let b = p.sum()?
+        return p.ast.add(.Test(c, a, b))
+    }
+    let flip = (p.sees_at(1, "in") || p.sees_at(1, "like") || p.sees_at(1, "between")) && p.take("not")
+    let e: u64 = if p.take("between") {
+        let lo = p.sum()?
+        p.need("and")?
+        let hi = p.sum()?
+        let x = p.ast.add(.Test(.Ge, a, lo))
+        let y = p.ast.add(.Test(.Le, a, hi))
+        p.ast.add(.And(x, y))
+    } else if p.take("like") {
+        let s = p.string()?
+        p.ast.add(.Like(a, move s))
+    } else if p.take("in") {
+        p.need("(")?
+        if p.sees("select") || p.sees("with") {
+            let s = p.query()?
+            p.need(")")?
+            p.ast.add(.InSelect(a, s))
+        } else {
+            let list: Vec<u64> = []
+            loop {
+                list.push(p.expr()?)
+                if !p.take(",") { break }
+            }
+            p.need(")")?
+            p.ast.add(.In(a, move list))
+        }
+    } else if p.sees("is") {
+        fail Fail { msg: "IS is not supported" }
+    } else {
+        return a
+    }
+    if flip { p.ast.add(.Not(e)) } else { e }
+}
+
+fn Parser.sum(mut p: Parser) -> u64 fails { Fail } {
+    let a = p.product()?
+    loop {
+        let op: Math = if p.take("+") { .Add } else if p.take("-") { .Sub } else { break }
+        let b = p.product()?
+        a = p.ast.add(.Op(op, a, b))
+    }
+    a
+}
+
+fn Parser.product(mut p: Parser) -> u64 fails { Fail } {
+    let a = p.atom()?
+    loop {
+        let op: Math = if p.take("*") { .Mul } else if p.take("/") { .Div } else { break }
+        let b = p.atom()?
+        a = p.ast.add(.Op(op, a, b))
+    }
+    a
+}
+
+fn Parser.call(mut p: Parser, f: Fun) -> u64 fails { Fail } {
+    p.i += 2
+    let distinct = p.take("distinct")
+    let arg = if p.sees("*") && f is .Count { p.i += 1; p.ast.add(.Star) } else { p.expr()? }
+    p.need(")")?
+    p.ast.add(.Agg(f, arg, distinct))
+}
+
+fn Parser.atom(mut p: Parser) -> u64 fails { Fail } {
+    let kind = p.toks[p.i].kind
+    let text = p.toks[p.i].text.clone()
+    if p.take("-") {
+        let a = p.atom()?
+        let zero = p.ast.add(.Num(0, 0))
+        return p.ast.add(.Op(.Sub, zero, a))
+    }
+    if p.take("(") {
+        let e: u64 = if p.sees("select") || p.sees("with") {
+            let s = p.query()?
+            p.ast.add(.Scalar(s))
+        } else {
+            p.expr()?
+        }
+        p.need(")")?
+        return e
+    }
+    if kind is .Num {
+        let .Some((v, scale)) = number(text) else { fail p.bad("a number of up to 18 digits") }
+        p.i += 1
+        return p.ast.add(.Num(v, scale))
+    }
+    if kind is .Text {
+        p.i += 1
+        return p.ast.add(.Text(move text))
+    }
+    if kind is .Word {
+        if p.take("null") { return p.ast.add(.Null) }
+        if text == "date" && p.toks[p.i + 1].kind is .Text {
+            p.i += 1
+            let s = p.string()?
+            return p.ast.add(.Day(parse_day(s)?))
+        }
+        if p.take("case") { return p.cases()? }
+        if p.sees_at(1, "(") {
+            if text == "count" { return p.call(.Count)? }
+            if text == "sum" { return p.call(.Sum)? }
+            if text == "avg" { return p.call(.Avg)? }
+            if text == "min" { return p.call(.Min)? }
+            if text == "max" { return p.call(.Max)? }
+            if text == "exists" {
+                p.i += 2
+                let s = p.query()?
+                p.need(")")?
+                return p.ast.add(.Exists(s))
+            }
+            if text == "cast" {
+                p.i += 2
+                let s = p.string()?
+                p.need("as")?
+                p.need("date")?
+                p.need(")")?
+                return p.ast.add(.Day(parse_day(s)?))
+            }
+            if text == "extract" {
+                p.i += 2
+                p.need("year")?
+                p.need("from")?
+                let e = p.expr()?
+                p.need(")")?
+                return p.ast.add(.Year(e))
+            }
+            if text == "substring" || text == "substr" {
+                p.i += 2
+                let e = p.expr()?
+                if !p.take("from") { p.need(",")? }
+                let from = p.count()?
+                if !p.take("for") { p.need(",")? }
+                let len = p.count()?
+                p.need(")")?
+                return p.ast.add(.Substr(e, from, len))
+            }
+            fail Fail { msg: "the function \"$text\" is not supported" }
+        }
+    }
+    let a = p.name()?
+    if p.take(".") {
+        let b = p.name()?
+        return p.ast.add(.Name(move a, move b))
+    }
+    p.ast.add(.Name("", move a))
+}
+
+fn Parser.cases(mut p: Parser) -> u64 fails { Fail } {
+    p.need("when")?
+    let c = p.expr()?
+    p.need("then")?
+    let a = p.expr()?
+    let b: u64 = if p.sees("when") {
+        p.cases()?
+    } else {
+        let e: u64 = if p.take("else") { p.expr()? } else { p.ast.add(.Null) }
+        p.need("end")?
+        e
+    }
+    p.ast.add(.Case(c, a, b))
+}
+
+test "a script parses" {
+    let s = parse(b"CREATE TABLE t (a BIGINT NOT NULL, b DECIMAL(15,2)); -- note\nSELECT a, sum(b) AS s FROM t WHERE a < 1.50 GROUP BY a ORDER BY s DESC LIMIT 3")?
+    assert s.len() == 2
+    assert s[1] is .Select { ast: _, root: 0, from: _, to: _ }
+}
+
+test "an unknown statement fails" {
+    let failed = false
+    let none: Vec<Stmt> = []
+    let _ = parse(b"DROP TABLE t") catch { _ => { failed = true; move none } }
+    assert failed
+}

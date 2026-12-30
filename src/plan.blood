@@ -1,0 +1,564 @@
+/// From a parsed SELECT to pipelines. Planning and running alternate: a subquery is a constant, a
+/// set of keys or a table by the time that the rest of the query needs it.
+namespace duck
+
+/// A column that expressions can name: `col` of `rel`, or an expression.
+struct Name { of: str, name: str, rel: u64, col: u64, node: u64 }
+
+/// A condition with a subquery that reads the rows around it.
+struct Late {
+    block: Block
+    anti: bool
+    /// `x IN (SELECT y ...)`: x and y, or `NONE`.
+    x: u64
+    y: u64
+    /// The condition around a scalar subquery, or `NONE`.
+    cond: u64
+}
+
+/// A SELECT whose names are resolved, before it is joined.
+struct Block {
+    select: u64
+    rels: Vec<u64> = []
+    names: Vec<Name> = []
+    conds: Vec<u64> = []
+    /// Conditions that read rows around the SELECT.
+    outer: Vec<u64> = []
+    /// Relations of LEFT JOINs and their conditions.
+    lefts: Vec<(u64, u64)> = []
+    late: Vec<Late> = []
+    /// Relations with at most one row for each combination of rows of others.
+    links: Vec<(u64, u64)> = []
+    /// Expressions that are equal in every row.
+    same: Vec<Vec<u64>> = []
+}
+
+pub struct Out {
+    names: Vec<str>
+    tys: Vec<Ty>
+    cols: Vec<Vec<i64>>
+    /// The only grouping key, or `NONE`.
+    key: u64 = NONE
+}
+
+struct Edge { r: u64, a: u64, s: u64, b: u64 }
+
+/// What `Planner.tree` still has to join, by relation.
+struct Graph {
+    edges: Vec<Edge>
+    local: Vec<Vec<u64>>
+    share: Vec<f64>
+    /// Child and parent.
+    kids: Vec<(u64, u64)> = []
+    post: Vec<u64>
+    used: Vec<bool> = []
+    built: u64 = 0
+}
+
+pub struct Planner {
+    db: Db
+    q: Prog = Prog {}
+    /// Scalar subqueries that have a value.
+    values: Vec<(u64, u64)> = []
+    /// Subqueries that are tables.
+    made: Vec<(u64, u64)> = []
+}
+
+fn mask_of(rels: [u64]) -> u64 {
+    let m: u64 = 0
+    for r in rels { m = m | (1u64 << r) }
+    m
+}
+
+@inline
+fn within(part: u64, all: u64) -> bool { (part & (0xffff_ffff_ffff_ffffu64 ^ all)) == 0 }
+
+fn single(m: u64) -> bool { m != 0 && (m & (m - 1)) == 0 }
+
+fn first_rel(m: u64) -> u64 {
+    let r: u64 = 0
+    while r < 63 && (m >> r) & 1 == 0 { r += 1 }
+    r
+}
+
+fn count_bits(m: u64) -> u64 {
+    let n: u64 = 0
+    for r in 0..64u64 { n += (m >> r) & 1 }
+    n
+}
+
+fn bad(msg: str) -> Fail { Fail { msg: msg.clone() } }
+
+/// The expressions right below an expression.
+fn below(e: Ex) -> Vec<u64> {
+    match e {
+        .Op(_, a, b) | .Test(_, a, b) | .And(a, b) | .Or(a, b) => [a, b]
+        .Not(a) | .InSelect(a, _) | .Like(a, _) | .Agg(_, a, _) | .Year(a) | .Substr(a, _, _) => [a]
+        .In(a, list) => {
+            let all = list.clone()
+            all.push(a)
+            all
+        }
+        .Case(a, b, c) => [a, b, c]
+        _ => []
+    }
+}
+
+fn Ast.has_agg(ast: Ast, e: u64) -> bool {
+    if ast.ex[e] is .Agg(_, _, _) { return true }
+    for x in below(ast.ex[e]) { if ast.has_agg(x) { return true } }
+    false
+}
+
+fn Ast.scalars(ast: Ast, e: u64, mut out: Vec<u64>) {
+    if ast.ex[e] is .Scalar(s) { out.push(s) }
+    for x in below(ast.ex[e]) { ast.scalars(x, mut out) }
+}
+
+/// Whether a SELECT only filters and joins, so that the one around it can do its work.
+fn Ast.is_plain(ast: Ast, s: u64) -> bool {
+    let q = ast.selects[s]
+    if q.group.len() > 0 || q.having.len() > 0 || q.distinct || q.limit.is_some() || q.from.len() == 0 { return false }
+    for f in q.from { if f.left.is_some() { return false } }
+    for (e, _) in q.items { if ast.has_agg(e) { return false } }
+    true
+}
+
+fn Planner.relation(mut p: Planner, table: u64, null: bool) -> u64 fails { Fail } {
+    if p.q.rels.len() == 63 { fail bad("a query can read up to 63 tables") }
+    p.q.rels.push(Rel { table, null })
+    p.q.rels.len() - 1
+}
+
+fn Planner.source(mut p: Planner, ast: Ast, mut b: Block, f: From) needs { std.tasks.Tasks } fails { Fail } {
+    let from = b.names.len()
+    let table: u64 = NONE
+    if f.select is .Some(s) {
+        if ast.is_plain(s) && f.left.is_none() {
+            let inner = p.open(ast, s, [])?
+            for (e, name) in ast.selects[s].items {
+                if ast.ex[e] is .Star {
+                    for n in inner.names { b.names.push(Name { of: f.alias.clone(), name: n.name.clone(), rel: n.rel, col: n.col, node: n.node }) }
+                } else {
+                    let node = p.bind(ast, inner.names, [], NONE, e)?
+                    b.names.push(Name { of: f.alias.clone(), name: name.clone(), rel: 0, col: 0, node })
+                }
+            }
+            for r in inner.rels { b.rels.push(r) }
+            for c in inner.conds { b.conds.push(c) }
+            for l in move inner.late { b.late.push(move l) }
+        } else {
+            table = p.table_of(ast, s)?
+        }
+    } else {
+        table = p.db.table(f.table) ?? NONE
+        if table == NONE { fail Fail { msg: "there is no table \"${f.table}\"" } }
+    }
+    if table != NONE {
+        let r = p.relation(table, f.left.is_some())?
+        b.rels.push(r)
+        for c in 0..p.db.tables[table].cols.len() {
+            b.names.push(Name { of: f.alias.clone(), name: p.db.tables[table].cols[c].name.clone(), rel: r, col: c, node: NONE })
+        }
+        if f.left is .Some(on) {
+            let node = p.bind(ast, b.names, [], NONE, on)?
+            b.lefts.push((r, node))
+        }
+    }
+    if f.names.len() > b.names.len() - from { fail bad("a table alias has too many column names") }
+    for i in 0..f.names.len() { b.names[from + i].name = f.names[i].clone() }
+}
+
+/// Resolves the sources and conditions of a SELECT.
+fn Planner.open(mut p: Planner, ast: Ast, s: u64, outer: [Name]) -> Block needs { std.tasks.Tasks } fails { Fail } {
+    let b = Block { select: s }
+    for f in ast.selects[s].from { p.source(ast, mut b, f)? }
+    for e in ast.selects[s].cond { p.cond(ast, mut b, e, outer)? }
+    b
+}
+
+fn Planner.cond(mut p: Planner, ast: Ast, mut b: Block, e: u64, outer: [Name]) needs { std.tasks.Tasks } fails { Fail } {
+    match ast.ex[e] {
+        .And(x, y) => {
+            p.cond(ast, mut b, x, outer)?
+            p.cond(ast, mut b, y, outer)?
+            return
+        }
+        .Not(x) => {
+            if ast.ex[x] is .Exists(s) { return p.semi(ast, mut b, s, NONE, true, outer)? }
+            if ast.ex[x] is .InSelect(y, s) { return p.semi(ast, mut b, s, y, true, outer)? }
+        }
+        .Exists(s) => { return p.semi(ast, mut b, s, NONE, false, outer)? }
+        .InSelect(x, s) => { return p.semi(ast, mut b, s, x, false, outer)? }
+        _ => {}
+    }
+    let subs: Vec<u64> = []
+    ast.scalars(e, mut subs)
+    let late = false
+    for s in subs {
+        if p.value_of(s) != NONE { continue }
+        let inner = p.open(ast, s, b.names)?
+        if inner.outer.len() == 0 {
+            let v = p.scalar(ast, move inner)?
+            p.values.push((s, v))
+        } else {
+            if late { fail bad("a condition with several correlated subqueries is not supported") }
+            late = true
+            b.late.push(Late { block: move inner, anti: false, x: NONE, y: NONE, cond: e })
+        }
+    }
+    if !late {
+        let node = p.bind(ast, b.names, outer, NONE, e)?
+        p.require(mut b, node)?
+    }
+}
+
+fn Planner.value_of(p: Planner, s: u64) -> u64 {
+    for (a, node) in p.values { if a == s { return node } }
+    NONE
+}
+
+fn Prog.split_and(q: Prog, e: u64, mut out: Vec<u64>) {
+    if q.nodes[e].op is .And(a, b) {
+        q.split_and(a, mut out)
+        q.split_and(b, mut out)
+    } else if !(q.nodes[e].op is .Const(1)) && !out.contains(e) {
+        out.push(e)
+    }
+}
+
+fn Prog.split_or(q: Prog, e: u64, mut out: Vec<Vec<u64>>) {
+    if q.nodes[e].op is .Or(a, b) {
+        q.split_or(a, mut out)
+        q.split_or(b, mut out)
+    } else {
+        let all: Vec<u64> = []
+        q.split_and(e, mut all)
+        out.push(move all)
+    }
+}
+
+/// Adds a condition to a block, in parts that are as small as possible.
+fn Planner.require(mut p: Planner, mut b: Block, e: u64) fails { Fail } {
+    let mask = mask_of(b.rels)
+    let parts: Vec<u64> = []
+    p.q.split_and(e, mut parts)
+    for part in parts {
+        if !(p.q.nodes[part].op is .Or(_, _)) {
+            if within(p.q.nodes[part].rels, mask) { b.conds.push(part) } else { b.outer.push(part) }
+            continue
+        }
+        let arms: Vec<Vec<u64>> = []
+        p.q.split_or(part, mut arms)
+        // What all arms have in common holds by itself.
+        let common: Vec<u64> = []
+        for c in arms[0] {
+            let all = true
+            for a in arms { all = all && a.contains(c) }
+            if all { common.push(c) }
+        }
+        let rest = p.q.value(0, .Bool)
+        for a in arms {
+            let arm = p.q.value(1, .Bool)
+            for c in a { if !common.contains(c) { arm = p.q.both(arm, c)? } }
+            rest = p.q.either(rest, arm)?
+        }
+        for c in common { p.require(mut b, c)? }
+        if p.q.nodes[rest].op is .Const(1) { continue }
+        if within(p.q.nodes[rest].rels, mask) { b.conds.push(rest) } else { b.outer.push(rest) }
+        if single(p.q.nodes[rest].rels) { continue }
+        // What the arms say about one relation can filter it early.
+        for r in b.rels {
+            let some = p.q.value(0, .Bool)
+            for a in arms {
+                let arm = p.q.value(1, .Bool)
+                for c in a { if !common.contains(c) && p.q.nodes[c].rels == 1u64 << r { arm = p.q.both(arm, c)? } }
+                some = p.q.either(some, arm)?
+            }
+            if !(p.q.nodes[some].op is .Const(_)) { b.conds.push(some) }
+        }
+    }
+}
+
+/// EXISTS and IN.
+fn Planner.semi(mut p: Planner, ast: Ast, mut b: Block, s: u64, x: u64, anti: bool, outer: [Name]) needs { std.tasks.Tasks } fails { Fail } {
+    let inner = p.open(ast, s, b.names)?
+    if x == NONE {
+        if inner.outer.len() > 0 && !ast.is_plain(s) { fail bad("this kind of correlated EXISTS is not supported") }
+        if inner.outer.len() == 0 && !ast.is_plain(s) {
+            let some = p.finish(ast, move inner)?.rows() > 0
+            let v = p.q.value(if some != anti { 1 } else { 0 }, .Bool)
+            return p.require(mut b, v)?
+        }
+        b.late.push(Late { block: move inner, anti, x: NONE, y: NONE, cond: NONE })
+        return
+    }
+    if ast.selects[s].items.len() != 1 { fail bad("a subquery of IN must have one column") }
+    let a = p.bind(ast, b.names, outer, NONE, x)?
+    let y: u64 = NONE
+    if inner.outer.len() == 0 {
+        let out = p.finish(ast, move inner)?
+        let table = p.keep(out)
+        let r = p.relation(table, false)?
+        y = p.q.column(p.db, r, 0)
+        if !p.matching(a, y) { fail bad("the two sides of IN have types that do not match") }
+        if anti && (p.q.nodes[a].null || (p.q.nodes[y].null && out.cols[0].contains(NULL))) { fail bad("NOT IN with NULLs is not supported") }
+        if set_of(out.cols[0]) is .Some(set) {
+            let e = p.member(a, move set)
+            if anti { e = p.q.negate(e)? }
+            return p.require(mut b, e)?
+        }
+        inner = Block { select: s, rels: [r] }
+    } else {
+        if !ast.is_plain(s) { fail bad("this kind of correlated IN is not supported") }
+        y = p.bind(ast, inner.names, [], NONE, ast.selects[s].items[0].0)?
+        if !p.matching(a, y) { fail bad("the two sides of IN have types that do not match") }
+        if anti && (p.q.nodes[a].null || p.q.nodes[y].null) { fail bad("NOT IN with NULLs is not supported") }
+    }
+    b.late.push(Late { block: move inner, anti, x: a, y, cond: NONE })
+}
+
+fn Planner.matching(p: Planner, a: u64, b: u64) -> bool {
+    let x = p.q.nodes[a].ty
+    if x is .Dbl { return false }
+    if x is .Str(s) && !p.db.texts[s].sorted { return false }
+    x == p.q.nodes[b].ty
+}
+
+/// Whether `a` is in a set. NULL is not.
+fn Planner.member(mut p: Planner, a: u64, move set: Set) -> u64 {
+    p.q.sets.push(move set)
+    p.member_of(a, p.q.sets.len() - 1)
+}
+
+fn Planner.member_of(mut p: Planner, a: u64, set: u64) -> u64 {
+    p.q.add(Node { op: .InSet(a, set), ty: .Bool, null: false, lo: 0, hi: 1, rels: p.q.nodes[a].rels })
+}
+
+fn find_name(names: [Name], of: str, name: str) -> u64 fails { Fail } {
+    let at: u64 = NONE
+    for i in 0..names.len() {
+        if names[i].name == name && (of == "" || names[i].of == of) {
+            if at != NONE { fail Fail { msg: "the column \"$name\" is ambiguous" } }
+            at = i
+        }
+    }
+    at
+}
+
+fn Planner.named(mut p: Planner, n: Name) -> u64 { if n.node != NONE { n.node } else { p.q.column(p.db, n.rel, n.col) } }
+
+/// An expression with its names resolved. `select`: its columns can be named too.
+fn Planner.bind(mut p: Planner, ast: Ast, names: [Name], outer: [Name], select: u64, e: u64) -> u64 fails { Fail } {
+    match ast.ex[e] {
+        .Num(v, scale) => p.q.value(v, if scale == 0 { .Int } else { .Dec(scale) })
+        .Text(s) => literal(mut p.db, mut p.q, s)
+        .Day(d) => p.q.value(d, .Date)
+        .Null => p.q.value(NULL, .Int)
+        .Name(of, name) => {
+            let i = find_name(names, of, name)?
+            if i != NONE { return p.named(names[i]) }
+            i = find_name(outer, of, name)?
+            if i != NONE { return p.named(outer[i]) }
+            if select != NONE && of == "" {
+                for (x, title) in ast.selects[select].items { if title == name && x != e { return p.bind(ast, names, outer, NONE, x)? } }
+            }
+            fail Fail { msg: "there is no column \"$name\"" }
+        }
+        .Star => fail bad("* is only possible as a column of its own and in count(*)")
+        .Op(m, a, b) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            let y = p.bind(ast, names, outer, select, b)?
+            arith(mut p.q, mut p.db, m, x, y)?
+        }
+        .Test(c, a, b) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            let y = p.bind(ast, names, outer, select, b)?
+            compare(mut p.q, mut p.db, c, x, y)?
+        }
+        .And(a, b) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            let y = p.bind(ast, names, outer, select, b)?
+            p.q.both(x, y)?
+        }
+        .Or(a, b) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            let y = p.bind(ast, names, outer, select, b)?
+            p.q.either(x, y)?
+        }
+        .Not(a) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            p.q.negate(x)?
+        }
+        .In(a, list) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            let items: Vec<u64> = []
+            for i in list { items.push(p.bind(ast, names, outer, select, i)?) }
+            one_of(mut p.q, mut p.db, x, items)?
+        }
+        .Exists(_) | .InSelect(_, _) => fail bad("EXISTS and IN (SELECT ...) are only supported as conditions that AND joins")
+        .Scalar(s) => {
+            let v = p.value_of(s)
+            if v == NONE { fail bad("a correlated subquery is only supported in WHERE") }
+            v
+        }
+        .Like(a, s) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            like(mut p.q, p.db, x, s)?
+        }
+        .Case(c, a, b) => {
+            let t = p.bind(ast, names, outer, select, c)?
+            let x = p.bind(ast, names, outer, select, a)?
+            let y = p.bind(ast, names, outer, select, b)?
+            choose(mut p.q, mut p.db, t, x, y)?
+        }
+        .Agg(f, a, distinct) => {
+            let x: u64 = if ast.ex[a] is .Star { NONE } else { p.bind(ast, names, outer, select, a)? }
+            p.aggregate(f, x, distinct)?
+        }
+        .Year(a) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            p.q.year(x)?
+        }
+        .Substr(a, from, len) => {
+            let x = p.bind(ast, names, outer, select, a)?
+            p.q.substr(x, from, len)?
+        }
+    }
+}
+
+fn Planner.aggregate(mut p: Planner, f: Fun, x: u64, distinct: bool) -> u64 fails { Fail } {
+    if x == NONE { return p.q.add(Node { op: .Agg(f, x, false), ty: .Int, null: false, lo: 0, hi: HIGH, rels: 0 }) }
+    let n = p.q.nodes[x]
+    if distinct && !(f is .Count | .Min | .Max) { fail bad("DISTINCT is only supported in count") }
+    if f is .Sum | .Avg && !(n.ty is .Int | .Dec(_) | .Dbl) { fail bad("sum and avg need numbers") }
+    if f is .Min | .Max && n.ty is .Str(s) && !p.db.texts[s].sorted { fail bad("min and max of this text column are not supported") }
+    let ty: Ty = match f { .Count => .Int, .Avg => .Dbl, _ => n.ty }
+    let kept = f is .Min | .Max
+    p.q.add(Node { op: .Agg(f, x, distinct && f is .Count), ty, null: !(f is .Count), lo: if kept { n.lo } else { LOW }, hi: if kept { n.hi } else { HIGH }, rels: n.rels })
+}
+
+/// The value of a subquery that stands for one.
+fn Planner.scalar(mut p: Planner, ast: Ast, move b: Block) -> u64 needs { std.tasks.Tasks } fails { Fail } {
+    let out = p.finish(ast, move b)?
+    if out.cols.len() != 1 { fail bad("a scalar subquery must have one column") }
+    if out.rows() > 1 { fail bad("a scalar subquery has more than one row") }
+    let v = if out.rows() == 0 { null_of(out.tys[0]) } else { out.cols[0][0] }
+    p.q.value(v, out.tys[0])
+}
+
+fn Out.rows(o: Out) -> u64 { if o.cols.len() == 0 { 0 } else { o.cols[0].len() } }
+
+/// Makes a table of a result.
+fn Planner.keep(mut p: Planner, o: Out) -> u64 {
+    let t = Table { name: "", cols: [], rows: o.rows() }
+    for i in 0..o.cols.len() {
+        let lo = HIGH
+        let hi = LOW
+        let null = false
+        let real = o.tys[i] is .Dbl
+        for x in o.cols[i] {
+            if is_null(o.tys[i], x) { null = true } else if !real { lo = std.num.min(lo, x); hi = std.num.max(hi, x) }
+        }
+        if real { lo = LOW; hi = HIGH } else if lo > hi { lo = 0; hi = 0 }
+        t.cols.push(Column { name: o.names[i].clone(), ty: o.tys[i], data: .I64(o.cols[i].clone()), lo, hi, unique: o.key == i, null })
+    }
+    p.db.tables.push(move t)
+    p.db.tables.len() - 1
+}
+
+/// The result of a subquery in FROM as a table. The same subquery runs once.
+fn Planner.table_of(mut p: Planner, ast: Ast, s: u64) -> u64 needs { std.tasks.Tasks } fails { Fail } {
+    for (a, t) in p.made { if a == s { return t } }
+    let b = p.open(ast, s, [])?
+    let out = p.finish(ast, move b)?
+    let t = p.keep(out)
+    p.made.push((s, t))
+    t
+}
+
+/// Runs a block whose names are resolved.
+fn Planner.finish(mut p: Planner, ast: Ast, move b: Block) -> Out needs { std.tasks.Tasks } fails { Fail } {
+    if b.outer.len() > 0 { fail bad("this correlated subquery is not supported") }
+    let s = ast.selects[b.select]
+    let nodes: Vec<u64> = []
+    let names: Vec<str> = []
+    let grouped = s.group.len() > 0 || s.having.len() > 0 || s.distinct
+    for (e, name) in s.items {
+        if ast.ex[e] is .Star {
+            for n in b.names { nodes.push(p.named(n)); names.push(n.name.clone()) }
+        } else {
+            grouped = grouped || ast.has_agg(e)
+            nodes.push(p.bind(ast, b.names, [], NONE, e)?)
+            names.push(name.clone())
+        }
+    }
+    let n = names.len()
+    let keys: Vec<u64> = []
+    for e in s.group {
+        if ast.ex[e] is .Num(k, 0) {
+            if k < 1 || k.to_u64() > n { fail bad("GROUP BY names a column that does not exist") }
+            keys.push(nodes[k.to_u64() - 1])
+        } else {
+            keys.push(p.bind(ast, b.names, [], b.select, e)?)
+        }
+    }
+    if s.distinct {
+        if keys.len() > 0 || s.having.len() > 0 { fail bad("DISTINCT with GROUP BY is not supported") }
+        for (e, _) in s.items { if ast.has_agg(e) { fail bad("DISTINCT with aggregates is not supported") } }
+        for i in 0..n { keys.push(nodes[i]) }
+    }
+    let having: Vec<u64> = []
+    for e in s.having {
+        let subs: Vec<u64> = []
+        ast.scalars(e, mut subs)
+        for x in subs {
+            if p.value_of(x) == NONE {
+                let inner = p.open(ast, x, [])?
+                let v = p.scalar(ast, move inner)?
+                p.values.push((x, v))
+            }
+        }
+        let h = p.bind(ast, b.names, [], b.select, e)?
+        p.q.split_and(h, mut having)
+    }
+    let order: Vec<(u64, bool)> = []
+    for (e, desc) in s.order {
+        let at: u64 = NONE
+        if ast.ex[e] is .Num(k, 0) {
+            if k < 1 || k.to_u64() > n { fail bad("ORDER BY names a column that does not exist") }
+            at = k.to_u64() - 1
+        } else if ast.ex[e] is .Name("", name) {
+            for i in 0..n { if at == NONE && names[i] == name { at = i } }
+        }
+        if at == NONE {
+            let x = p.bind(ast, b.names, [], b.select, e)?
+            grouped = grouped || ast.has_agg(e)
+            for i in 0..nodes.len() { if at == NONE && nodes[i] == x { at = i } }
+            if at == NONE { nodes.push(x); at = nodes.len() - 1 }
+        }
+        order.push((at, desc))
+    }
+    let tys: Vec<Ty> = []
+    for i in 0..n { tys.push(p.q.nodes[nodes[i]].ty) }
+    if grouped { p.early(mut b, keys, mut nodes, mut having)? }
+    let pipe = p.join(mut b)?
+    p.late(ast, mut pipe, mut b)?
+    let key: u64 = NONE
+    if keys.len() == 1 { for i in 0..n { if nodes[i] == keys[0] { key = i } } }
+    let cols = if grouped {
+        p.grouped(pipe, b, keys, nodes, having, move order, s.limit ?? NONE)?
+    } else {
+        let t = Top { nodes: move nodes, order: move order, limit: s.limit ?? NONE }
+        let spec: Spec = .Rows(Top { nodes: t.nodes.clone(), order: t.order.clone(), limit: t.limit })
+        top(p.db, p.q, t, run(p.db, p.q, [], pipe, spec)?)
+    }
+    cols.truncate(n)
+    Out { names: move names, tys: move tys, cols: move cols, key }
+}
+
+/// Runs a whole SELECT.
+pub fn Planner.select(mut p: Planner, ast: Ast, root: u64) -> Out needs { std.tasks.Tasks } fails { Fail } {
+    let b = p.open(ast, root, [])?
+    p.finish(ast, move b)?
+}

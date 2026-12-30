@@ -1,0 +1,1 @@
+Package { name: "duckblood", entry: "duck.main", ffi: Ffi {} }

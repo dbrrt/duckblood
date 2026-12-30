@@ -1,0 +1,180 @@
+/// Tables in memory. A value of any type is an `i64` once it is read: numbers and dates are
+/// themselves, a DOUBLE is its bits, and text is an index into a `Text`.
+namespace duck
+
+/// What a statement fails with.
+pub struct Fail { msg: str }
+
+@derive(Copy, Eq)
+pub enum Ty {
+    Int
+    /// Scale.
+    Dec(u64)
+    Dbl
+    Date
+    Bool
+    /// The text store that the values index.
+    Str(u64)
+    /// Up to 7 bytes, packed so that numeric order is text order.
+    Short
+}
+
+/// NULL in every type but DOUBLE, where it is NaN.
+pub const NULL: i64 = std.i64.MIN
+
+/// A row id that stands for "no row", from an outer join.
+pub const NO_ROW: u32 = 0xffff_ffff
+
+/// The values of one column in the narrowest type that holds them all.
+pub enum Data {
+    U8(Vec<u8>)
+    I16(Vec<i16>)
+    I32(Vec<i32>)
+    I64(Vec<i64>)
+    /// The value is the row number: text without a dictionary.
+    Row
+}
+
+pub struct Column {
+    name: str
+    ty: Ty
+    data: Data
+    lo: i64
+    hi: i64
+    /// No value comes twice.
+    unique: bool = false
+    /// Row `i` holds `lo + i`.
+    serial: bool = false
+    /// It may hold NULL.
+    null: bool = false
+}
+
+pub struct Table {
+    name: str
+    cols: Vec<Column>
+    rows: u64
+}
+
+/// Strings back to back.
+pub struct Text {
+    bytes: Vec<u8>
+    /// Where each string starts, and the end of the last.
+    at: Vec<u32>
+    /// The strings are sorted and differ, so their numbers compare as they do.
+    sorted: bool
+}
+
+pub struct Db {
+    tables: Vec<Table> = []
+    texts: Vec<Text> = []
+    threads: u64 = 1
+}
+
+pub fn Text.len(t: Text) -> u64 { t.at.len() - 1 }
+
+@inline
+pub fn Text.get(t: Text, i: u64) -> [u8] {
+    t.bytes.view_of()[t.at[i].to_u64()..t.at[i + 1].to_u64()]
+}
+
+/// The number of a string in a sorted store.
+pub fn Text.find(t: Text, s: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = t.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(t.get(mid), s) {
+            .Less => { lo = mid + 1 }
+            .Equal => { return .Some(mid) }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+pub fn Db.table(db: Db, name: str) -> Option<u64> {
+    db.tables.find_index({ t => t.name == name })
+}
+
+/// Integers that columns are stored in.
+pub trait Num {
+    fn wide(x: Self) -> i64
+    fn cut(x: i64) -> Self
+    fn within(x: Self, lo: Self, hi: Self) -> bool
+}
+impl Num for u8 {
+    @inline(always)
+    fn wide(x: u8) -> i64 { x.to_i64() }
+    @inline(always)
+    fn cut(x: i64) -> u8 { x.to_u8() }
+    @inline(always)
+    fn within(x: u8, lo: u8, hi: u8) -> bool { x >= lo && x <= hi }
+}
+impl Num for i16 {
+    @inline(always)
+    fn wide(x: i16) -> i64 { x.to_i64() }
+    @inline(always)
+    fn cut(x: i64) -> i16 { x.to_i16() }
+    @inline(always)
+    fn within(x: i16, lo: i16, hi: i16) -> bool { x >= lo && x <= hi }
+}
+impl Num for i32 {
+    @inline(always)
+    fn wide(x: i32) -> i64 { x.to_i64() }
+    @inline(always)
+    fn cut(x: i64) -> i32 { x.to_i32() }
+    @inline(always)
+    fn within(x: i32, lo: i32, hi: i32) -> bool { x >= lo && x <= hi }
+}
+impl Num for i64 {
+    @inline(always)
+    fn wide(x: i64) -> i64 { x }
+    @inline(always)
+    fn cut(x: i64) -> i64 { x }
+    @inline(always)
+    fn within(x: i64, lo: i64, hi: i64) -> bool { x >= lo && x <= hi }
+}
+
+pub fn Data.at(d: Data, i: u64) -> i64 {
+    match d {
+        .U8(v) => v[i].to_i64()
+        .I16(v) => v[i].to_i64()
+        .I32(v) => v[i].to_i64()
+        .I64(v) => v[i]
+        .Row => i.to_i64()
+    }
+}
+
+/// Days from 1970-01-01 of a date.
+@overflow(wrap)
+pub fn days_of(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Year, month and day of a day number.
+@overflow(wrap)
+pub fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    ((yoe + era * 400) + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+test "dates go both ways" {
+    assert days_of(1970, 1, 1) == 0
+    assert days_of(1998, 9, 2) == 10471
+    let ok = true
+    for d in -200000i64..200000i64 {
+        let (y, m, dd) = date_of(d)
+        if days_of(y, m, dd) != d { ok = false }
+    }
+    assert ok
+}

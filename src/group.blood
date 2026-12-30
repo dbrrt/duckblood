@@ -1,0 +1,288 @@
+/// GROUP BY: which keys are needed, how they are packed, and expressions over the groups.
+namespace duck
+
+/// The aggregates in an expression.
+fn Prog.aggregates(q: Prog, e: u64, stop: [u64], mut out: Vec<u64>) {
+    for s in stop { if s == e { return } }
+    if q.nodes[e].op is .Agg(_, _, _) {
+        if !out.contains(e) { out.push(e) }
+        return
+    }
+    let (a, b, c) = inputs(q.nodes[e].op)
+    for x in [a, b, c] { if x != NONE { q.aggregates(x, stop, mut out) } }
+}
+
+/// A column of the groups.
+fn Prog.own(mut q: Prog, c: u64, ty: Ty, null: bool, lo: i64, hi: i64) -> u64 { q.add(Node { op: .Own(c), ty, null, lo, hi, rels: 0 }) }
+
+/// An expression over rows as one over groups.
+fn Planner.lift(mut p: Planner, map: [(u64, u64)], e: u64) -> u64 fails { Fail } {
+    for (a, b) in map { if a == e { return b } }
+    let n = p.q.nodes[e]
+    let op: Op = match n.op {
+        .Const(_) | .Own(_) => { return e }
+        .Col(r, c) => {
+            let name = p.db.tables[p.q.rels[r].table].cols[c].name
+            fail Fail { msg: "the column \"$name\" is neither grouped nor in an aggregate" }
+        }
+        .Agg(_, _, _) | .Guard(_, _) => fail bad("an aggregate inside of an aggregate")
+        .Math(m, a, b) => .Math(m, p.lift(map, a)?, p.lift(map, b)?)
+        .FMath(m, a, b) => .FMath(m, p.lift(map, a)?, p.lift(map, b)?)
+        .ToDbl(a) => .ToDbl(p.lift(map, a)?)
+        .Test(c, a, b) => .Test(c, p.lift(map, a)?, p.lift(map, b)?)
+        .FTest(c, a, b) => .FTest(c, p.lift(map, a)?, p.lift(map, b)?)
+        .TextTest(c, a, b) => .TextTest(c, p.lift(map, a)?, p.lift(map, b)?)
+        .Down(a, k, up) => .Down(p.lift(map, a)?, k, up)
+        .In(a, l) => .In(p.lift(map, a)?, l)
+        .InSet(a, l) => .InSet(p.lift(map, a)?, l)
+        .Lookup(a, l) => .Lookup(p.lift(map, a)?, l)
+        .Like(a, l) => .Like(p.lift(map, a)?, l)
+        .And(a, b) => .And(p.lift(map, a)?, p.lift(map, b)?)
+        .Or(a, b) => .Or(p.lift(map, a)?, p.lift(map, b)?)
+        .Not(a) => .Not(p.lift(map, a)?)
+        .Case(a, b, c) => .Case(p.lift(map, a)?, p.lift(map, b)?, p.lift(map, c)?)
+        .Year(a) => .Year(p.lift(map, a)?)
+        .Substr(a, from, len) => .Substr(p.lift(map, a)?, from, len)
+    }
+    p.q.add(Node { op, rels: 0, ..n })
+}
+
+/// The relations whose rows a key determines.
+fn Planner.determined(p: Planner, b: Block, key: u64) -> u64 {
+    let m: u64 = 0
+    let equal: Vec<u64> = [key]
+    for c in b.same { if c.contains(key) { for x in c { equal.push(x) } } }
+    for x in equal { if p.is_unique(x) { m = m | p.q.nodes[x].rels } }
+    if m == 0 { return m }
+    loop {
+        let before = m
+        for (child, need) in b.links { if within(need, m) { m = m | (1u64 << child) } }
+        if m == before { return m }
+    }
+}
+
+struct Plan { keys: Vec<u64>, aggs: Vec<Agg> }
+
+/// The column of an aggregate, which is made once.
+fn Plan.column(mut g: Plan, f: Fun, arg: u64, ty: Ty, null: bool, safe: bool) -> u64 {
+    for i in 0..g.aggs.len() { if g.aggs[i].f == f && g.aggs[i].arg == arg { return g.keys.len() + i } }
+    g.aggs.push(Agg { f, arg, ty, null, safe })
+    g.keys.len() + g.aggs.len() - 1
+}
+
+/// How many values a key can have, and whether that is known.
+fn width(n: Node) -> f64 {
+    if n.ty is .Dbl { return 1.0e30 }
+    n.hi.to_f64() - n.lo.to_f64() + 1.0 + (if n.null { 1.0 } else { 0.0 })
+}
+
+fn Plan.spec(move g: Plan, q: Prog, rows: f64) -> GroupBy {
+    let total = 1.0
+    for k in g.keys { total *= width(q.nodes[k]) }
+    let exact = total < 4.0e18
+    let by = GroupBy { keys: [], aggs: [], lo: [], span: [], total: 1, exact, direct: false }
+    if exact {
+        for k in g.keys {
+            let n = q.nodes[k]
+            by.lo.push(n.lo)
+            by.span.push((n.hi - n.lo).to_u64() + (if n.null { 2 } else { 1 }))
+            by.total *= by.span[by.span.len() - 1]
+        }
+        by.direct = by.total <= 65536 || (by.total <= 1u64 << 24 && by.total.to_f64() <= rows * 4.0)
+    }
+    by.keys = std.mem.take(mut g.keys)
+    by.aggs = std.mem.take(mut g.aggs)
+    by
+}
+
+/// Groups a pipeline and computes `nodes` for each group that `having` keeps.
+fn Planner.grouped(mut p: Planner, pipe: Pipe, b: Block, keys: Vec<u64>, move nodes: Vec<u64>, having: [u64], move order: Vec<(u64, bool)>, limit: u64) -> Vec<Vec<i64>> needs { std.tasks.Tasks } fails { Fail } {
+    // A key that another one determines needs no comparison: any value of the group does.
+    let all: Vec<u64> = []
+    for k in keys { if !all.contains(k) && !(p.q.nodes[k].op is .Const(_)) { all.push(k) } }
+    let given: Vec<u64> = []
+    let wide = 0u64
+    let ruler: u64 = NONE
+    for k in all {
+        let m = p.determined(b, k)
+        if count_bits(m) > count_bits(wide) { wide = m; ruler = k }
+    }
+    let g = Plan { keys: [], aggs: [] }
+    for k in all {
+        let m = p.q.nodes[k].rels
+        if k != ruler && m != 0 && within(m, wide) { given.push(k) } else { g.keys.push(k) }
+    }
+    for k in g.keys { if p.q.nodes[k].ty is .Str(s) && !p.db.texts[s].sorted { fail bad("grouping by text with more than 65535 different values is not supported") } }
+    let aggs: Vec<u64> = []
+    for e in nodes { p.q.aggregates(e, all, mut aggs) }
+    for e in having { p.q.aggregates(e, all, mut aggs) }
+    let map: Vec<(u64, u64)> = []
+    for i in 0..g.keys.len() {
+        let n = p.q.nodes[g.keys[i]]
+        map.push((g.keys[i], p.q.own(i, n.ty, n.null, n.lo, n.hi)))
+    }
+    // count(DISTINCT x): first the groups of all keys and x, then the groups of those.
+    let apart: u64 = NONE
+    for a in aggs {
+        if p.q.nodes[a].op is .Agg(_, x, true) {
+            if apart != NONE && apart != x { fail bad("count(DISTINCT) of two different values is not supported") }
+            apart = x
+        }
+    }
+    let real = g.keys.len()
+    if apart != NONE { g.keys.push(apart) }
+    let shift: u64 = if apart != NONE { 1 } else { 0 }
+    for k in given {
+        let n = p.q.nodes[k]
+        let c = g.column(.Any, k, n.ty, n.null, false)
+        map.push((k, p.q.own(c - shift, n.ty, n.null, n.lo, n.hi)))
+    }
+    let always = keys.len() > 0
+    let counts: Vec<u64> = []
+    for a in aggs {
+        let .Agg(f, x, distinct) = p.q.nodes[a].op else { continue }
+        if distinct { counts.push(a); continue }
+        let n = p.q.nodes[a]
+        let arg = if x == NONE { n } else { p.q.nodes[x] }
+        if x != NONE && f is .Count && !arg.null { x = NONE }
+        if f is .Count {
+            let c = g.column(.Count, x, .Int, arg.null && x != NONE, false)
+            map.push((a, p.q.own(c - shift, .Int, false, 0, HIGH)))
+            continue
+        }
+        let some: u64 = NONE
+        if arg.null || !always || f is .Avg {
+            let c = g.column(.Count, if arg.null { x } else { NONE }, .Int, arg.null, false)
+            some = p.q.own(c - shift, .Int, false, 0, HIGH)
+        }
+        let v: u64 = NONE
+        if f is .Sum | .Avg {
+            let most = std.f64.max(arg.hi.to_f64(), 0.0 - arg.lo.to_f64()) * std.f64.max(pipe.rows.to_f64(), 1.0)
+            let shadow = !(arg.ty is .Dbl) && most * 4.0 > FIT
+            let c = g.column(.Sum, x, arg.ty, arg.null, shadow)
+            v = p.q.own(c - shift, arg.ty, false, LOW, HIGH)
+            if shadow {
+                let y = p.q.to_dbl(x)
+                let d = g.column(.Sum, y, .Dbl, arg.null, false)
+                let f = p.q.own(d - shift, .Dbl, false, LOW, HIGH)
+                let scaled = p.q.value(bits(power(arg.ty.scale()).to_f64()), .Dbl)
+                let whole = p.q.float_math(.Mul, f, scaled)
+                v = if n.ty is .Dbl { whole } else { p.q.add(Node { op: .Guard(v, whole), ty: arg.ty, null: false, lo: LOW, hi: HIGH, rels: 0 }) }
+                if n.ty is .Dbl { v = f }
+            }
+        } else {
+            let c = g.column(f, x, arg.ty, arg.null, false)
+            v = p.q.own(c - shift, arg.ty, false, arg.lo, arg.hi)
+        }
+        if f is .Avg {
+            let u = p.q.to_dbl(v)
+            let w = p.q.to_dbl(some)
+            v = p.q.float_math(.Div, u, w)
+        } else if some != NONE {
+            let none = p.q.value(0, .Int)
+            let t = p.q.int_test(.Gt, some, none)
+            let null = p.q.value(null_of(arg.ty), arg.ty)
+            v = choose(mut p.q, mut p.db, t, v, null)?
+        }
+        map.push((a, v))
+    }
+    let chunks: Vec<(u64, Vec<Vec<i64>>)> = []
+    if apart == NONE {
+        chunks = group(p.db, p.q, [], pipe, (move g).spec(p.q, pipe.est))?
+    } else {
+        let again = Plan { keys: [], aggs: [] }
+        for i in 0..real {
+            let n = p.q.nodes[g.keys[i]]
+            again.keys.push(p.q.own(i, n.ty, n.null, n.lo, n.hi))
+        }
+        for i in 0..g.aggs.len() {
+            let a = g.aggs[i]
+            let e = p.q.own(real + 1 + i, a.ty, false, LOW, HIGH)
+            again.aggs.push(Agg { f: if a.f is .Count { .Sum } else { a.f }, arg: e, ty: a.ty, null: a.null || a.f is .Any | .Min | .Max, safe: true })
+        }
+        let n = p.q.nodes[apart]
+        let x = p.q.own(real, n.ty, n.null, n.lo, n.hi)
+        again.aggs.push(Agg { f: .Count, arg: x, ty: n.ty, null: true })
+        for a in counts { map.push((a, p.q.own(real + again.aggs.len() - 1, .Int, false, 0, HIGH))) }
+        let (rows, cols) = one_chunk(group(p.db, p.q, [], pipe, (move g).spec(p.q, pipe.est))?)
+        let r = p.q.rels.len()
+        let next = Pipe { src: .Groups, rows, rels: [r], est: 0.0 }
+        chunks = group(p.db, p.q, cols, next, (move again).spec(p.q, rows.to_f64()))?
+    }
+    let out = Pipe { src: .Groups, rows: 0, rels: [p.q.rels.len()], est: 0.0 }
+    for e in having { out.keep(p.lift(map, e)?) }
+    let t = Top { nodes: [], order: move order, limit }
+    for e in nodes { t.nodes.push(p.lift(map, e)?) }
+    run_groups(p.db, p.q, chunks, out, t)?
+}
+
+fn one_chunk(move chunks: Vec<(u64, Vec<Vec<i64>>)>) -> (u64, Vec<Vec<i64>>) {
+    let n: u64 = 0
+    let out: Vec<Vec<i64>> = []
+    for (m, cols) in move chunks {
+        n += m
+        if out.len() == 0 { out = move cols; continue }
+        for i in 0..out.len() { extend<i64>(mut out[i], cols[i]) }
+    }
+    (n, move out)
+}
+
+/// `count(y)` and `sum(y)` of the relation of a LEFT JOIN: groups it by its keys before it joins,
+/// so that rows with many partners do not multiply.
+fn Planner.early(mut p: Planner, mut b: Block, keys: [u64], mut nodes: Vec<u64>, mut having: Vec<u64>) needs { std.tasks.Tasks } fails { Fail } {
+    if keys.len() == 0 || b.lefts.len() != 1 || b.late.len() > 0 { return }
+    let (r, on) = b.lefts[0]
+    let own = 1u64 << r
+    for e in b.conds { if (p.q.nodes[e].rels & own) != 0 { return } }
+    for e in keys { if (p.q.nodes[e].rels & own) != 0 { return } }
+    let aggs: Vec<u64> = []
+    for e in nodes { p.q.aggregates(e, keys, mut aggs) }
+    for e in having { p.q.aggregates(e, keys, mut aggs) }
+    if aggs.len() == 0 { return }
+    for a in aggs {
+        let .Agg(f, x, false) = p.q.nodes[a].op else { return }
+        if x == NONE || !(f is .Count | .Sum) || p.q.nodes[x].rels != own { return }
+    }
+    let parts: Vec<u64> = []
+    p.q.split_and(on, mut parts)
+    let local: Vec<u64> = []
+    let conds: Vec<u64> = []
+    for e in parts { if within(p.q.nodes[e].rels, own) { local.push(e) } else { conds.push(e) } }
+    let xs: Vec<u64> = []
+    let ys: Vec<u64> = []
+    let rest: Vec<u64> = []
+    p.pairs(conds, own, mut xs, mut ys, mut rest)
+    if rest.len() > 0 || ys.len() == 0 { return }
+    for y in ys { if p.is_unique(y) || p.q.nodes[y].ty is .Dbl { return } }
+
+    let inner = ys.clone()
+    for a in aggs { inner.push(a) }
+    let tys: Vec<Ty> = [p.q.nodes[e].ty for e in inner]
+    let names: Vec<str> = ["" for _ in inner]
+    let sub = p.scan(r, local)
+    sub.est = sub.rows.to_f64()
+    let cols = p.grouped(sub, Block { select: b.select }, ys, move inner, [], [], NONE)?
+    let table = p.keep(Out { names: move names, tys: move tys, cols: move cols, key: if ys.len() == 1 { 0 } else { NONE } })
+    let new = p.relation(table, true)?
+    let map: Vec<(u64, u64)> = []
+    for k in keys { map.push((k, k)) }
+    for i in 0..aggs.len() {
+        let v = p.q.column(p.db, new, ys.len() + i)
+        if p.q.nodes[aggs[i]].op is .Agg(.Count, _, _) {
+            let zero = p.q.value(0, .Int)
+            let some = p.q.int_test(.Ge, v, zero)
+            v = choose(mut p.q, mut p.db, some, v, zero)?
+        }
+        map.push((aggs[i], p.aggregate(.Sum, v, false)?))
+    }
+    for i in 0..nodes.len() { nodes[i] = p.lift(map, nodes[i])? }
+    for i in 0..having.len() { having[i] = p.lift(map, having[i])? }
+    let all = p.q.value(1, .Bool)
+    for i in 0..xs.len() {
+        let y = p.q.column(p.db, new, i)
+        let t = p.q.int_test(.Eq, xs[i], y)
+        all = p.q.both(all, t)?
+    }
+    b.lefts = [(new, all)]
+    for i in 0..b.rels.len() { if b.rels[i] == r { b.rels[i] = new } }
+}

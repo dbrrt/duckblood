@@ -1,0 +1,383 @@
+/// Computes expressions for a batch of rows, one node after the other.
+namespace duck
+
+/// Rows in a batch.
+pub const STEP: u64 = 2048
+pub const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+pub struct Batch {
+    n: u64 = 0
+    /// Row ids by relation. The groups come after the last relation.
+    ids: Vec<Vec<u32>>
+    /// Values by node, valid if `seen` is `now` or `NONE`.
+    regs: Vec<Vec<i64>>
+    seen: Vec<u64>
+    now: u64 = 1
+    /// A relation whose rows follow each other, or `NONE`.
+    flat: u64 = NONE
+    /// A result did not fit.
+    over: bool = false
+    pick: Vec<u32>
+    /// For joins: packed keys, the tuples they find, the rows those belong to, and rows that matched.
+    pack: Vec<u64> = []
+    hit: Vec<u32> = []
+    from: Vec<u32> = []
+    mark: Vec<u8> = []
+}
+
+pub fn Batch.new(q: Prog) -> Batch {
+    let b = Batch { ids: [], regs: [], seen: Vec.filled(q.nodes.len(), 0), pick: Vec.filled(STEP, 0) }
+    for _ in 0..=q.rels.len() { b.ids.push([]) }
+    for _ in 0..q.nodes.len() { b.regs.push([]) }
+    b
+}
+
+/// Makes room for the ids of a relation.
+pub fn Batch.hold(mut b: Batch, r: u64) { if b.ids[r].len() == 0 { b.ids[r] = Vec.filled(STEP, 0) } }
+
+/// New rows: nothing is computed yet.
+@inline
+pub fn Batch.fresh(mut b: Batch, n: u64) {
+    b.n = n
+    b.now += 1
+    b.flat = NONE
+}
+
+/// The same rows with more ids: what is computed stays, but not for relations that changed.
+@inline
+pub fn Batch.fresh_keep(mut b: Batch) { let flat = b.flat; b.fresh(b.n); b.flat = flat }
+
+fn load<T: Num>(mut out: [i64], v: [T], ids: [u32], flat: bool) {
+    if out.len() != ids.len() || ids.len() == 0 { return }
+    if flat {
+        let from = ids[0].to_u64()
+        let part = v[from..from + ids.len()]
+        for i in 0..out.len() { out[i] = T.wide(part[i]) }
+    } else {
+        for i in 0..out.len() { out[i] = T.wide(v[ids[i].to_u64()]) }
+    }
+}
+
+fn load_outer<T: Num>(mut out: [i64], v: [T], ids: [u32], none: i64) {
+    if out.len() != ids.len() { return }
+    for i in 0..out.len() { out[i] = if ids[i] == NO_ROW { none } else { T.wide(v[ids[i].to_u64()]) } }
+}
+
+@inline(always)
+fn each(mut o: [i64], x: [i64], null: bool, f: (i64) -> i64) {
+    if x.len() != o.len() { return }
+    for i in 0..o.len() { o[i] = if null && x[i] == NULL { NULL } else { f(x[i]) } }
+}
+
+@inline(always)
+fn zip(mut o: [i64], x: [i64], y: [i64], null: bool, f: (i64, i64) -> i64) {
+    if x.len() != o.len() || y.len() != o.len() { return }
+    for i in 0..o.len() { o[i] = if null && (x[i] == NULL || y[i] == NULL) { NULL } else { f(x[i], y[i]) } }
+}
+
+@inline(always)
+fn bit(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+@inline(always)
+fn fzip(mut o: [i64], x: [i64], y: [i64], f: (f64, f64) -> bool) {
+    if x.len() != o.len() || y.len() != o.len() { return }
+    for i in 0..o.len() {
+        let u = dbl(x[i])
+        let v = dbl(y[i])
+        o[i] = if u != u || v != v { NULL } else { bit(f(u, v)) }
+    }
+}
+
+@inline(always)
+fn fcalc(mut o: [i64], x: [i64], y: [i64], f: (f64, f64) -> f64) {
+    if x.len() != o.len() || y.len() != o.len() { return }
+    for i in 0..o.len() { o[i] = bits(f(dbl(x[i]), dbl(y[i]))) }
+}
+
+/// Integer arithmetic that may not fit. Returns whether it did.
+fn checked(m: Math, mut o: [i64], x: [i64], y: [i64]) -> bool {
+    let ok = true
+    for i in 0..o.len() {
+        if x[i] == NULL || y[i] == NULL {
+            o[i] = NULL
+        } else {
+            let f = fmath(m, x[i].to_f64(), y[i].to_f64())
+            if f > 9.2e18 || f < -9.2e18 { ok = false }
+            o[i] = math(m, x[i], y[i])
+        }
+    }
+    ok
+}
+
+fn text_of(db: Db, ty: Ty, v: i64) -> [u8] {
+    if ty is .Str(t) { return db.texts[t].get(v.to_u64()) }
+    db.texts[0].bytes.view_of()[0..0]
+}
+
+/// Whether each value is one more than the value before.
+fn in_a_row(v: [i64]) -> bool {
+    if v.len() == 0 || v[0] < 0 { return false }
+    let ok = true
+    for i in 1..v.len() { if v[i] != v[i - 1] + 1 { ok = false } }
+    ok
+}
+
+/// `LIKE '%...'` for texts that follow each other from `first` on: looks for the first part of the
+/// pattern in all of them at once.
+fn like_all(t: Text, p: Pattern, first: u64, mut o: [i64]) {
+    let n = o.len()
+    for i in 0..n { o[i] = 0 }
+    let ends = t.at.view_of()[first + 1..first + n + 1]
+    let end = ends[n - 1].to_u64()
+    let at = t.at[first].to_u64()
+    let i: u64 = 0
+    while i < n {
+        at = std.bytes.find(t.bytes, at, end, p.parts[0])
+        if at >= end { return }
+        while i < n && ends[i].to_u64() <= at { i += 1 }
+        if i == n { return }
+        if p.matches(t.get(first + i)) { o[i] = 1 }
+        at = ends[i].to_u64()
+        i += 1
+    }
+}
+
+/// The inputs of a node, or `NONE`.
+pub fn inputs(op: Op) -> (u64, u64, u64) {
+    match op {
+        .Col(_, _) | .Own(_) | .Const(_) => (NONE, NONE, NONE)
+        .Math(_, a, b) | .FMath(_, a, b) | .Test(_, a, b) | .FTest(_, a, b) | .TextTest(_, a, b) => (a, b, NONE)
+        .And(a, b) | .Or(a, b) | .Guard(a, b) => (a, b, NONE)
+        .ToDbl(a) | .Down(a, _, _) | .In(a, _) | .Lookup(a, _) | .InSet(a, _) | .Like(a, _) | .Not(a) | .Year(a) | .Substr(a, _, _) | .Agg(_, a, _) => (a, NONE, NONE)
+        .Case(a, b, c) => (a, b, c)
+    }
+}
+
+/// Fills the register of node `e` for the rows of `b`.
+pub fn eval(db: Db, q: Prog, own: [Vec<i64>], mut b: Batch, e: u64) {
+    if b.seen[e] == b.now || b.seen[e] == NONE { return }
+    let node = q.nodes[e]
+    let (a, c, d) = inputs(node.op)
+    if a != NONE { eval(db, q, own, mut b, a) }
+    if c != NONE { eval(db, q, own, mut b, c) }
+    if d != NONE { eval(db, q, own, mut b, d) }
+    let out: Vec<i64> = std.mem.take(mut b.regs[e])
+    if out.len() == 0 { out = Vec.filled(STEP, 0) }
+    b.seen[e] = b.now
+    let n = b.n
+    if node.op is .Const(v) {
+        for i in 0..STEP { out[i] = v }
+        b.seen[e] = NONE
+    } else {
+        fill(db, q, own, mut b, node, mut out, n)
+    }
+    b.regs[e] = move out
+}
+
+fn fill(db: Db, q: Prog, own: [Vec<i64>], mut b: Batch, node: Node, mut out: Vec<i64>, n: u64) {
+    let o: [i64] = out.slice_mut(0, n)
+    match node.op {
+        .Const(_) | .Agg(_, _, _) => {}
+        .Col(r, c) => {
+            let ids = b.ids[r].view_of()[0..n]
+            let col = db.tables[q.rels[r].table].cols[c]
+            if q.rels[r].null {
+                let none = null_of(node.ty)
+                match col.data {
+                    .U8(v) => load_outer<u8>(mut o, v, ids, none)
+                    .I16(v) => load_outer<i16>(mut o, v, ids, none)
+                    .I32(v) => load_outer<i32>(mut o, v, ids, none)
+                    .I64(v) => load_outer<i64>(mut o, v, ids, none)
+                    .Row => { for i in 0..n { o[i] = if ids[i] == NO_ROW { NULL } else { ids[i].to_i64() } } }
+                }
+            } else {
+                let flat = b.flat == r
+                match col.data {
+                    .U8(v) => load<u8>(mut o, v, ids, flat)
+                    .I16(v) => load<i16>(mut o, v, ids, flat)
+                    .I32(v) => load<i32>(mut o, v, ids, flat)
+                    .I64(v) => load<i64>(mut o, v, ids, flat)
+                    .Row => { for i in 0..n { o[i] = ids[i].to_i64() } }
+                }
+            }
+        }
+        .Own(c) => {
+            let r = q.rels.len()
+            load<i64>(mut o, own[c], b.ids[r].view_of()[0..n], b.flat == r)
+        }
+        .Math(m, x, y) => {
+            let u = b.regs[x].view_of()[0..n]
+            let v = b.regs[y].view_of()[0..n]
+            if node.wide {
+                if !checked(m, mut o, u, v) { b.over = true }
+            } else {
+                match m {
+                    .Add => zip(mut o, u, v, node.null) { p, r => p.wrapping_add(r) }
+                    .Sub => zip(mut o, u, v, node.null) { p, r => p.wrapping_sub(r) }
+                    .Mul => zip(mut o, u, v, node.null) { p, r => p.wrapping_mul(r) }
+                    .Div => {}
+                }
+            }
+        }
+        .FMath(m, x, y) => {
+            let u = b.regs[x].view_of()[0..n]
+            let v = b.regs[y].view_of()[0..n]
+            match m {
+                .Add => fcalc(mut o, u, v) { p, r => p + r }
+                .Sub => fcalc(mut o, u, v) { p, r => p - r }
+                .Mul => fcalc(mut o, u, v) { p, r => p * r }
+                .Div => fcalc(mut o, u, v) { p, r => if r == 0.0 { std.f64.NAN } else { p / r } }
+            }
+        }
+        .ToDbl(x) => {
+            let u = b.regs[x].view_of()[0..n]
+            for i in 0..n { o[i] = if u[i] == NULL { bits(std.f64.NAN) } else { bits(u[i].to_f64()) } }
+        }
+        .Test(c, x, y) => {
+            let u = b.regs[x].view_of()[0..n]
+            let v = b.regs[y].view_of()[0..n]
+            match c {
+                .Eq => zip(mut o, u, v, node.null) { p, r => bit(p == r) }
+                .Ne => zip(mut o, u, v, node.null) { p, r => bit(p != r) }
+                .Lt => zip(mut o, u, v, node.null) { p, r => bit(p < r) }
+                .Le => zip(mut o, u, v, node.null) { p, r => bit(p <= r) }
+                .Gt => zip(mut o, u, v, node.null) { p, r => bit(p > r) }
+                .Ge => zip(mut o, u, v, node.null) { p, r => bit(p >= r) }
+            }
+        }
+        .FTest(c, x, y) => {
+            let u = b.regs[x].view_of()[0..n]
+            let v = b.regs[y].view_of()[0..n]
+            match c {
+                .Eq => fzip(mut o, u, v) { p, r => p == r }
+                .Ne => fzip(mut o, u, v) { p, r => p != r }
+                .Lt => fzip(mut o, u, v) { p, r => p < r }
+                .Le => fzip(mut o, u, v) { p, r => p <= r }
+                .Gt => fzip(mut o, u, v) { p, r => p > r }
+                .Ge => fzip(mut o, u, v) { p, r => p >= r }
+            }
+        }
+        .TextTest(c, x, y) => {
+            for i in 0..n {
+                let u = b.regs[x][i]
+                let v = b.regs[y][i]
+                o[i] = if u == NULL || v == NULL { NULL } else {
+                    let less = std.bytes.cmp(text_of(db, q.nodes[x].ty, u), text_of(db, q.nodes[y].ty, v))
+                    bit(holds(c, match less { .Less => -1, .Equal => 0, .Greater => 1 }, 0))
+                }
+            }
+        }
+        .Down(x, k, up) => each(mut o, b.regs[x].view_of()[0..n], node.null) { v => down(v, k, up) }
+        .In(x, l) => {
+            let list = q.lists[l].view_of()
+            each(mut o, b.regs[x].view_of()[0..n], node.null) { v =>
+                let hit = false
+                for w in list { hit = hit || w == v }
+                bit(hit)
+            }
+        }
+        .Lookup(x, l) => {
+            let map = q.maps[l].view_of()
+            each(mut o, b.regs[x].view_of()[0..n], node.null) { v => map[v.to_u64()].to_i64() }
+        }
+        .InSet(x, l) => {
+            let words = q.sets[l].words.view_of()
+            let lo = q.sets[l].lo
+            let size = words.len() * 64
+            each(mut o, b.regs[x].view_of()[0..n], node.null) { v =>
+                let k = v.wrapping_sub(lo).to_u64()
+                if k < size { ((words[k >> 6] >> (k & 63)) & 1).to_i64() } else { 0 }
+            }
+        }
+        .Like(x, l) => {
+            let ty = q.nodes[x].ty
+            let u = b.regs[x].view_of()[0..n]
+            if ty is .Str(t) && q.pats[l].open && !q.pats[l].single && q.pats[l].parts.len() > 0 && in_a_row(u) {
+                like_all(db.texts[t], q.pats[l], u[0].to_u64(), mut o)
+                return
+            }
+            for i in 0..n { o[i] = if u[i] == NULL { NULL } else { bit(q.pats[l].matches(text_of(db, ty, u[i]))) } }
+        }
+        .And(x, y) => {
+            let u = b.regs[x].view_of()[0..n]
+            let v = b.regs[y].view_of()[0..n]
+            if node.null {
+                for i in 0..n { o[i] = if u[i] == 0 || v[i] == 0 { 0 } else if u[i] == NULL || v[i] == NULL { NULL } else { 1 } }
+            } else {
+                for i in 0..n { o[i] = u[i] & v[i] }
+            }
+        }
+        .Or(x, y) => {
+            let u = b.regs[x].view_of()[0..n]
+            let v = b.regs[y].view_of()[0..n]
+            if node.null {
+                for i in 0..n { o[i] = if u[i] == 1 || v[i] == 1 { 1 } else if u[i] == NULL || v[i] == NULL { NULL } else { 0 } }
+            } else {
+                for i in 0..n { o[i] = u[i] | v[i] }
+            }
+        }
+        .Not(x) => each(mut o, b.regs[x].view_of()[0..n], node.null) { v => v ^ 1 }
+        .Case(x, y, z) => {
+            let t = b.regs[x].view_of()[0..n]
+            let u = b.regs[y].view_of()[0..n]
+            let v = b.regs[z].view_of()[0..n]
+            for i in 0..n { o[i] = if t[i] == 1 { u[i] } else { v[i] } }
+        }
+        .Year(x) => each(mut o, b.regs[x].view_of()[0..n], node.null) { v => date_of(v).0 }
+        .Substr(x, from, len) => {
+            let ty = q.nodes[x].ty
+            let u = b.regs[x].view_of()[0..n]
+            for i in 0..n {
+                o[i] = if u[i] == NULL { NULL } else {
+                    let s = text_of(db, ty, u[i])
+                    let at = std.num.min(from - 1, s.len())
+                    short_of(s[at..std.num.min(at + len, s.len())])
+                }
+            }
+        }
+        .Guard(x, y) => {
+            for i in 0..n {
+                let f = dbl(b.regs[y][i])
+                if f > 9.2e18 || f < -9.2e18 { b.over = true }
+                o[i] = b.regs[x][i]
+            }
+        }
+    }
+}
+
+/// Keeps the rows whose condition `e` holds. `rels` are the relations that the batch has ids of.
+pub fn Batch.keep(mut b: Batch, e: u64, rels: [u64]) {
+    let k: u64 = 0
+    let n = b.n
+    let v = b.regs[e].view_of()[0..n]
+    let pick: [u32] = b.pick.slice_mut(0, n)
+    for i in 0..n {
+        pick[k] = i.to_u32()
+        k += if v[i] == 1 { 1 } else { 0 }
+    }
+    if k < n { b.gather(k, rels) }
+}
+
+/// Moves the first `k` picked rows to the front.
+pub fn Batch.gather(mut b: Batch, k: u64, rels: [u64]) {
+    for r in rels {
+        let ids: [u32] = b.ids[r].slice_mut(0, STEP)
+        let pick = b.pick.view_of()[0..k]
+        for i in 0..k { ids[i] = ids[pick[i].to_u64()] }
+    }
+    b.fresh(k)
+}
+
+test "LIKE over neighbours finds what LIKE of each finds" {
+    let t = Text { bytes: [], at: [0], sorted: false }
+    for s in ["abc", "", "xxab", "ab", "cab", "bca", "abxc", "c", "xabxxcx"] {
+        add_bytes(mut t.bytes, s)
+        t.at.push(t.bytes.len().to_u32())
+    }
+    for s in ["%ab%", "%ab%c", "%c", "%b%c%", "%nothing%", "%xx%"] {
+        let p = pattern(s)
+        let o: Vec<i64> = Vec.filled(t.len(), 7)
+        like_all(t, p, 0, mut o.view_of_mut())
+        for i in 0..t.len() { assert o[i] == bit(p.matches(t.get(i))) }
+    }
+}

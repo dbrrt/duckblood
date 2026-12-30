@@ -1,0 +1,462 @@
+/// The order of joins, and conditions with subqueries that read the rows around them.
+namespace duck
+
+fn Planner.rows_of(p: Planner, r: u64) -> u64 { p.db.tables[p.q.rels[r].table].rows }
+
+/// The column behind an expression that is one, if it holds what `f` asks.
+fn Planner.column_of(p: Planner, e: u64) -> Option<(u64, u64)> {
+    if p.q.nodes[e].op is .Col(r, c) { .Some((r, c)) } else { .None }
+}
+
+fn Planner.is_unique(p: Planner, e: u64) -> bool {
+    let .Some((r, c)) = p.column_of(e) else { return false }
+    p.db.tables[p.q.rels[r].table].cols[c].unique
+}
+
+/// Both sides of `a = b` for expressions of one type.
+fn Planner.sides(p: Planner, e: u64) -> Option<(u64, u64)> {
+    if p.q.nodes[e].op is .Test(.Eq, a, b) && !(p.q.nodes[b].op is .Const(_)) { .Some((a, b)) } else { .None }
+}
+
+/// Puts `a` and `b` into one class of equal expressions.
+fn Block.equal(mut b: Block, x: u64, y: u64) {
+    let i = b.same.find_index({ c => c.contains(x) })
+    let j = b.same.find_index({ c => c.contains(y) })
+    match (i, j) {
+        (.None, .None) => b.same.push([x, y])
+        (.Some(i), .None) => b.same[i].push(y)
+        (.None, .Some(j)) => b.same[j].push(x)
+        (.Some(i), .Some(j)) => {
+            if i != j {
+                let more = std.mem.take(mut b.same[j])
+                for e in more { b.same[i].push(e) }
+            }
+        }
+    }
+}
+
+/// Conditions like `e`, which reads only `x`, for everything that equals `x`.
+fn Planner.spread(mut p: Planner, b: Block, e: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = p.q.nodes[e]
+    let (x, k, _) = inputs(n.op)
+    if x == NONE { return out }
+    for c in b.same {
+        if !c.contains(x) { continue }
+        for y in c {
+            if y == x { continue }
+            if n.op is .InSet(_, s) { out.push(p.member_of(y, s)) }
+            if n.op is .Test(t, _, _) && p.q.nodes[k].op is .Const(_) { out.push(p.q.int_test(t, y, k)) }
+        }
+    }
+    out
+}
+
+/// Starts a pipeline over a relation with conditions on it.
+fn Planner.scan(mut p: Planner, r: u64, local: [u64]) -> Pipe {
+    let table = p.q.rels[r].table
+    let rows = p.rows_of(r)
+    let ranges: Vec<Range> = []
+    let keeps: Vec<(u64, u64)> = []
+    for e in local {
+        let n = p.q.nodes[e]
+        if n.op is .Const(v) {
+            if v != 1 { rows = 0 }
+            continue
+        }
+        if n.op is .Test(t, a, k) && !(t is .Ne) && p.q.nodes[a].op is .Col(_, c) && p.q.nodes[k].op is .Const(v) {
+            let col = p.db.tables[table].cols[c]
+            if !col.null {
+                let lo = col.lo
+                let hi = col.hi
+                match t {
+                    .Eq => { lo = std.num.max(lo, v); hi = std.num.min(hi, v) }
+                    .Lt => { hi = std.num.min(hi, v - 1) }
+                    .Le => { hi = std.num.min(hi, v) }
+                    .Gt => { lo = std.num.max(lo, v + 1) }
+                    .Ge => { lo = std.num.max(lo, v) }
+                    .Ne => {}
+                }
+                let had = false
+                for i in 0..ranges.len() {
+                    if ranges[i].col == c {
+                        ranges[i].lo = std.num.max(ranges[i].lo, lo)
+                        ranges[i].hi = std.num.min(ranges[i].hi, hi)
+                        if ranges[i].lo > ranges[i].hi { rows = 0 }
+                        had = true
+                    }
+                }
+                if lo > hi { rows = 0 }
+                if !had { ranges.push(Range { col: c, lo, hi }) }
+                continue
+            }
+        }
+        let cost: u64 = match n.op { .InSet(_, _) => 0, .Lookup(_, _) | .Test(_, _, _) => 1, .Like(_, _) => 3, _ => 2 }
+        keeps.push((cost, e))
+    }
+    let pipe = Pipe { src: .Scan { rel: r, ranges: move ranges }, rows, rels: [r], est: 0.0 }
+    for cost in 0..4u64 { for (c, e) in keeps { if c == cost { pipe.keep(e) } } }
+    pipe
+}
+
+fn Pipe.keep(mut pipe: Pipe, e: u64) { pipe.steps.push(Step { live: pipe.rels.clone(), act: .Keep(e) }) }
+
+fn Pipe.probe(mut pipe: Pipe, move probe: Probe) {
+    let new = probe.join.rels.clone()
+    let stays = probe.kind is .Inner | .Left
+    pipe.steps.push(Step { live: pipe.rels.clone(), act: .Probe(move probe) })
+    if stays { for r in new { pipe.rels.push(r) } }
+}
+
+/// Runs a pipeline up to here. The rest works on the rows that are left. Gives the values of `nodes`.
+fn Planner.freeze(p: Planner, mut pipe: Pipe, nodes: Vec<u64>) -> Vec<Vec<i64>> needs { std.tasks.Tasks } fails { Fail } {
+    if pipe.rels.len() == 0 { fail bad("a correlated subquery needs FROM around it") }
+    let (ids, vals) = collect(p.db, p.q, pipe, nodes.clone())?
+    let n = ids[0].len()
+    pipe.src = .Ids { rels: pipe.rels.clone(), ids: move ids }
+    pipe.rows = n
+    pipe.steps = []
+    pipe.est = n.to_f64()
+    vals
+}
+
+/// The order in which relations join a tree that starts at `root`, and how bad it is.
+fn Planner.attach(p: Planner, g: Graph, rels: [u64], root: u64) -> (Vec<(u64, u64)>, u64) {
+    let seen: Vec<u64> = [root]
+    let out: Vec<(u64, u64)> = []
+    let worse: u64 = 0
+    while seen.len() < rels.len() {
+        let child: u64 = NONE
+        let parent: u64 = NONE
+        let sure = false
+        for r in seen {
+            for s in rels {
+                if sure || seen.contains(s) { continue }
+                let n: u64 = 0
+                let unique = false
+                for e in g.edges {
+                    if e.r == r && e.s == s { n += 1; unique = unique || p.is_unique(e.b) }
+                }
+                if n == 0 { continue }
+                if unique || n > 1 { sure = true }
+                if sure || child == NONE { child = s; parent = r }
+            }
+        }
+        if child == NONE {
+            // Nothing connects the rest.
+            for s in rels { if !seen.contains(s) && (child == NONE || p.rows_of(s) < p.rows_of(child)) { child = s } }
+            parent = root
+            worse += 100
+        } else if !sure {
+            worse += 1
+        }
+        out.push((child, parent))
+        seen.push(child)
+    }
+    (out, worse)
+}
+
+/// Joins the relations of a block.
+fn Planner.join(mut p: Planner, mut b: Block) -> Pipe needs { std.tasks.Tasks } fails { Fail } {
+    let count = p.q.rels.len()
+    let g = Graph { edges: [], local: [], share: Vec.filled(count, 1.0), post: [] }
+    for _ in 0..count { g.local.push([]) }
+    let outer: u64 = 0
+    for (r, _) in b.lefts { outer = outer | (1u64 << r) }
+    let rels: Vec<u64> = []
+    for r in b.rels { if (outer >> r) & 1 == 0 { rels.push(r) } }
+    let last: Vec<u64> = []
+    let never = false
+    for e in b.conds {
+        let n = p.q.nodes[e]
+        if n.rels == 0 {
+            if n.op is .Const(v) { if v != 1 { never = true } } else { last.push(e) }
+        } else if (n.rels & outer) != 0 {
+            last.push(e)
+        } else if single(n.rels) {
+            g.local[first_rel(n.rels)].push(e)
+        } else {
+            if p.sides(e) is .Some((x, y)) { if single(p.q.nodes[x].rels) && single(p.q.nodes[y].rels) { b.equal(x, y) } }
+            g.post.push(e)
+        }
+    }
+    for c in b.same {
+        for x in c {
+            for y in c {
+                let r = first_rel(p.q.nodes[x].rels)
+                let s = first_rel(p.q.nodes[y].rels)
+                if r != s { g.edges.push(Edge { r, a: x, s, b: y }) }
+            }
+        }
+    }
+    for r in rels {
+        let own = g.local[r].clone()
+        for e in own { for f in p.spread(b, e) { p.locally(mut g, f) } }
+    }
+    for r in rels {
+        let pipe = p.scan(r, g.local[r])
+        g.share[r] = sample(p.db, p.q, pipe)
+    }
+    g.used = Vec.filled(g.post.len(), false)
+    if rels.len() == 0 {
+        if b.lefts.len() > 0 { fail bad("a LEFT JOIN needs a table before it") }
+        return Pipe { src: .Ids { rels: [], ids: [] }, rows: if never { 0 } else { 1 }, rels: [], est: 1.0 }
+    }
+    let root = rels[0]
+    let least: u64 = NONE
+    let most = -1.0
+    for r in rels {
+        let (_, worse) = p.attach(g, rels, r)
+        let n = p.rows_of(r).to_f64() * g.share[r]
+        if worse < least || (worse == least && n > most) { root = r; least = worse; most = n }
+    }
+    let (kids, _) = p.attach(g, rels, root)
+    g.kids = move kids
+    let pipe = p.tree(mut g, mut b, root)?
+    if never { pipe.rows = 0 }
+    let lefts = b.lefts.clone()
+    for (r, on) in lefts { p.left(mut pipe, r, on)? }
+    for e in last { pipe.keep(e) }
+    pipe
+}
+
+/// Adds a condition on one relation to it.
+fn Planner.locally(p: Planner, mut g: Graph, e: u64) {
+    let m = p.q.nodes[e].rels
+    if single(m) && first_rel(m) < g.local.len() && !g.local[first_rel(m)].contains(e) { g.local[first_rel(m)].push(e) }
+}
+
+/// The share of a relation that is left once everything below it has joined, about.
+fn Planner.share_below(p: Planner, g: Graph, r: u64) -> f64 {
+    let s = g.share[r]
+    for (c, parent) in g.kids { if parent == r { s *= p.share_below(g, c) } }
+    s
+}
+
+fn Planner.no_filters(p: Planner, g: Graph, r: u64) -> bool {
+    if g.local[r].len() > 0 { return false }
+    for (c, parent) in g.kids { if parent == r && !p.no_filters(g, c) { return false } }
+    true
+}
+
+/// A pipeline over `r` that joins everything below it in the tree.
+fn Planner.tree(mut p: Planner, mut g: Graph, mut b: Block, r: u64) -> Pipe needs { std.tasks.Tasks } fails { Fail } {
+    let pipe = p.scan(r, g.local[r])
+    g.built = g.built | (1u64 << r)
+    pipe.est = pipe.rows.to_f64() * g.share[r]
+    let wait: Vec<(u64, u64)> = []
+    for (c, parent) in g.kids { if parent == r { wait.push((c, parent)) } }
+    while wait.len() > 0 {
+        let at: u64 = 0
+        let best = 9.0
+        for i in 0..wait.len() {
+            let s = p.share_below(g, wait[i].0)
+            if s < best { best = s; at = i }
+        }
+        let (c, parent) = wait.remove(at) catch { _ => (NONE, NONE) }
+        let xs: Vec<u64> = []
+        let ys: Vec<u64> = []
+        for e in g.edges { if e.r == parent && e.s == c && !ys.contains(e.b) { xs.push(e.a); ys.push(e.b) } }
+        let whole = false
+        if ys.len() == 1 && p.column_of(ys[0]) is .Some((_, col)) {
+            whole = p.db.tables[p.q.rels[c].table].cols[col].serial && p.no_filters(g, c)
+        }
+        if whole {
+            // The row number is the key: nothing to build, and what is below joins here.
+            g.built = g.built | (1u64 << c)
+            pipe.probe(Probe { join: serial(c, p.q.nodes[ys[0]].lo, p.rows_of(c)), kind: .Inner, keys: xs.clone(), rest: .None })
+            b.links.push((c, p.q.nodes[xs[0]].rels))
+            for (d, parent) in g.kids { if parent == c { wait.push((d, parent)) } }
+        } else {
+            if ys.len() > 0 && p.rows_of(c) > 100000 && pipe.est * 8.0 < p.rows_of(c).to_f64() * g.share[c] {
+                // Few rows here: they tell which of the many rows there matter.
+                let vals = p.freeze(mut pipe, xs)?
+                for i in 0..xs.len() {
+                    if set_of(vals[i]) is .Some(set) {
+                        let e = p.member(ys[i], move set)
+                        p.locally(mut g, e)
+                    }
+                }
+            }
+            let sub = p.tree(mut g, mut b, c)?
+            let sure = false
+            for y in ys { sure = sure || p.is_unique(y) }
+            let one = sure && p.keeps_one(b, sub, c)
+            let (ids, vals) = collect(p.db, p.q, sub, ys.clone())?
+            let n = if ids.len() > 0 { ids[0].len() } else { 0 }
+            let share = n.to_f64() / std.num.max(p.rows_of(c), 1).to_f64()
+            if ys.len() > 0 && share < 0.7 {
+                for i in 0..ys.len() {
+                    let wanted = false
+                    for s in b.same { if s.contains(ys[i]) { for y in s { if !within(p.q.nodes[y].rels, g.built) { wanted = true } } } }
+                    if wanted {
+                        if set_of(vals[i]) is .Some(set) {
+                            let e = p.member(ys[i], move set)
+                            for f in p.spread(b, e) { if !within(p.q.nodes[f].rels, g.built) { p.locally(mut g, f) } }
+                        }
+                    }
+                }
+            }
+            let join = build(p.db, sub.rels, move ids, vals, one)?
+            let rest = p.left_over(join, xs, ys)?
+            if join.unique { b.links.push((c, p.reads(xs))) }
+            pipe.probe(Probe { join: move join, kind: .Inner, keys: xs.clone(), rest })
+            pipe.est *= std.f64.min(share, 1.0)
+        }
+        let have = mask_of(pipe.rels)
+        for i in 0..g.post.len() {
+            if g.used[i] || !within(p.q.nodes[g.post[i]].rels, have) { continue }
+            g.used[i] = true
+            // The keys of the join hold already.
+            let done = false
+            if p.sides(g.post[i]) is .Some((x, y)) {
+                for k in 0..xs.len() { if (xs[k] == x && ys[k] == y) || (xs[k] == y && ys[k] == x) { done = true } }
+            }
+            if !done { pipe.keep(g.post[i]) }
+        }
+    }
+    pipe
+}
+
+/// Whether a relation still has each of its rows at most once after what joined it.
+fn Planner.keeps_one(p: Planner, b: Block, pipe: Pipe, r: u64) -> bool {
+    for x in pipe.rels {
+        if x == r { continue }
+        let found = false
+        for (c, _) in b.links { if c == x { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+fn Planner.reads(p: Planner, nodes: [u64]) -> u64 {
+    let m: u64 = 0
+    for e in nodes { m = m | p.q.nodes[e].rels }
+    m
+}
+
+/// The keys that did not fit into the packed key of a join, as a condition.
+fn Planner.left_over(mut p: Planner, j: Join, xs: Vec<u64>, ys: Vec<u64>) -> Option<u64> fails { Fail } {
+    if j.lo.len() == ys.len() { return .None }
+    let e = p.q.value(1, .Bool)
+    for i in j.lo.len()..ys.len() {
+        let t = p.q.int_test(.Eq, xs[i], ys[i])
+        e = p.q.both(e, t)?
+    }
+    .Some(e)
+}
+
+/// Splits the conditions between a pipeline and new relations: pairs of keys, and the rest.
+fn Planner.pairs(p: Planner, conds: [u64], new: u64, mut xs: Vec<u64>, mut ys: Vec<u64>, mut rest: Vec<u64>) {
+    for e in conds {
+        if p.sides(e) is .Some((a, b)) {
+            let m = p.q.nodes[a].rels
+            let n = p.q.nodes[b].rels
+            if m != 0 && within(m, new) && n != 0 && (n & new) == 0 { ys.push(a); xs.push(b); continue }
+            if n != 0 && within(n, new) && m != 0 && (m & new) == 0 { ys.push(b); xs.push(a); continue }
+        }
+        rest.push(e)
+    }
+}
+
+fn Planner.all_of(mut p: Planner, conds: [u64], first: Option<u64>) -> Option<u64> fails { Fail } {
+    let e = first ?? p.q.value(1, .Bool)
+    for c in conds { e = p.q.both(e, c)? }
+    if p.q.nodes[e].op is .Const(1) { .None } else { .Some(e) }
+}
+
+fn Planner.left(mut p: Planner, mut pipe: Pipe, r: u64, on: u64) needs { std.tasks.Tasks } fails { Fail } {
+    let parts: Vec<u64> = []
+    p.q.split_and(on, mut parts)
+    let local: Vec<u64> = []
+    let conds: Vec<u64> = []
+    for e in parts { if p.q.nodes[e].rels == 1u64 << r || p.q.nodes[e].rels == 0 { local.push(e) } else { conds.push(e) } }
+    let xs: Vec<u64> = []
+    let ys: Vec<u64> = []
+    let rest: Vec<u64> = []
+    p.pairs(conds, 1u64 << r, mut xs, mut ys, mut rest)
+    let sub = p.scan(r, local)
+    let sure = false
+    for y in ys { sure = sure || p.is_unique(y) }
+    let (ids, vals) = collect(p.db, p.q, sub, ys.clone())?
+    let join = build(p.db, sub.rels, move ids, vals, sure)?
+    let more = p.left_over(join, xs, ys)?
+    let all = p.all_of(rest, more)?
+    pipe.probe(Probe { join: move join, kind: .Left, keys: move xs, rest: all })
+}
+
+/// Applies the conditions with correlated subqueries.
+fn Planner.late(mut p: Planner, ast: Ast, mut pipe: Pipe, mut b: Block) needs { std.tasks.Tasks } fails { Fail } {
+    let all: Vec<Late> = std.mem.take(mut b.late)
+    for l in move all {
+        let new = mask_of(l.block.rels)
+        let xs: Vec<u64> = []
+        let ys: Vec<u64> = []
+        let rest: Vec<u64> = []
+        let conds: Vec<u64> = std.mem.take(mut l.block.outer)
+        p.pairs(conds, new, mut xs, mut ys, mut rest)
+        if l.x != NONE { xs.push(l.x); ys.push(l.y) }
+        if xs.len() > 0 {
+            let vals = p.freeze(mut pipe, xs)?
+            for i in 0..xs.len() {
+                let (r, m) = (first_rel(p.q.nodes[ys[i]].rels), p.q.nodes[ys[i]].rels)
+                if single(m) && pipe.rows * 2 < p.rows_of(r) {
+                    if set_of(vals[i]) is .Some(set) { l.block.conds.push(p.member(ys[i], move set)) }
+                }
+            }
+        }
+        if l.cond != NONE {
+            p.scalar_per_row(ast, mut pipe, b, move l, xs, ys, rest)?
+            continue
+        }
+        let sub = p.join(mut l.block)?
+        p.late(ast, mut sub, mut l.block)?
+        let (ids, vals) = collect(p.db, p.q, sub, ys.clone())?
+        if ys.len() == 1 && rest.len() == 0 {
+            if set_of(vals[0]) is .Some(set) {
+                let e = p.member(xs[0], move set)
+                pipe.keep(if l.anti { p.q.negate(e)? } else { e })
+                continue
+            }
+        }
+        let join = build(p.db, sub.rels, move ids, vals, false)?
+        let more = p.left_over(join, xs, ys)?
+        let cond = p.all_of(rest, more)?
+        pipe.probe(Probe { join: move join, kind: if l.anti { .Anti } else { .Semi }, keys: move xs, rest: cond })
+    }
+}
+
+/// `x < (SELECT avg(...) ... WHERE key = outer key)`: the subquery groups by its keys and joins.
+fn Planner.scalar_per_row(mut p: Planner, ast: Ast, mut pipe: Pipe, b: Block, move l: Late, xs: Vec<u64>, ys: Vec<u64>, rest: Vec<u64>) needs { std.tasks.Tasks } fails { Fail } {
+    let s = ast.selects[l.block.select]
+    if rest.len() > 0 || xs.len() == 0 || s.items.len() != 1 || s.group.len() > 0 || s.having.len() > 0 || s.limit.is_some() || s.distinct {
+        fail bad("this correlated subquery is not supported")
+    }
+    let v = p.bind(ast, l.block.names, [], NONE, s.items[0].0)?
+    let aggs: Vec<u64> = []
+    p.q.aggregates(v, [], mut aggs)
+    if aggs.len() == 0 { fail bad("a correlated subquery must have an aggregate") }
+    for a in aggs { if p.q.nodes[a].op is .Agg(.Count, _, _) { fail bad("count in a correlated subquery is not supported") } }
+    let .Test(_, _, _) = ast.ex[l.cond] else { fail bad("a correlated subquery is only supported in a comparison") }
+    let block = move l.block
+    let sub = p.join(mut block)?
+    p.late(ast, mut sub, mut block)?
+    let nodes = ys.clone()
+    nodes.push(v)
+    let tys: Vec<Ty> = [p.q.nodes[e].ty for e in nodes]
+    let names: Vec<str> = ["" for _ in nodes]
+    let cols = p.grouped(sub, block, ys, move nodes, [], [], NONE)?
+    let table = p.keep(Out { names: move names, tys: move tys, cols: move cols, key: if ys.len() == 1 { 0 } else { NONE } })
+    let r = p.relation(table, false)?
+    let keys: Vec<u64> = [p.q.column(p.db, r, i) for i in 0..ys.len()]
+    let got = p.q.column(p.db, r, ys.len())
+    p.values.push((block.select, got))
+    let (ids, vals) = collect(p.db, p.q, p.scan(r, []), keys.clone())?
+    let join = build(p.db, [r], move ids, vals, false)?
+    let more = p.left_over(join, xs, keys)?
+    pipe.probe(Probe { join: move join, kind: .Inner, keys: xs.clone(), rest: more })
+    let e = p.bind(ast, b.names, [], NONE, l.cond)?
+    let parts: Vec<u64> = []
+    p.q.split_and(e, mut parts)
+    for x in parts { pipe.keep(x) }
+}

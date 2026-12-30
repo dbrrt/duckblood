@@ -1,0 +1,556 @@
+/// Typed expressions. Nodes live in an arena, name their inputs by index, and exist once each, so
+/// equal expressions are one node and are computed once.
+namespace duck
+
+@derive(Copy, Eq)
+pub enum Op {
+    /// Relation and column.
+    Col(u64, u64)
+    /// A column of the groups, after grouping.
+    Own(u64)
+    Const(i64)
+    Math(Math, u64, u64)
+    FMath(Math, u64, u64)
+    ToDbl(u64)
+    Test(Cmp, u64, u64)
+    FTest(Cmp, u64, u64)
+    TextTest(Cmp, u64, u64)
+    /// Division by a constant, rounded up or down.
+    Down(u64, i64, bool)
+    /// Whether the value is in a sorted list.
+    In(u64, u64)
+    /// A table with an entry for each value.
+    Lookup(u64, u64)
+    /// Whether the value is in a `Set`.
+    InSet(u64, u64)
+    Like(u64, u64)
+    And(u64, u64)
+    Or(u64, u64)
+    Not(u64)
+    Case(u64, u64, u64)
+    Year(u64)
+    Substr(u64, u64, u64)
+    Agg(Fun, u64, bool)
+    /// A sum, and the same sum as a DOUBLE to tell whether it overflowed.
+    Guard(u64, u64)
+}
+
+@derive(Copy, Eq)
+pub struct Node {
+    op: Op
+    ty: Ty
+    null: bool
+    lo: i64
+    hi: i64
+    /// The relations it reads, as bits.
+    rels: u64
+    /// The result may not fit.
+    wide: bool = false
+}
+
+pub struct Rel { table: u64, null: bool }
+
+/// Integers from `lo` on, as bits.
+pub struct Set { lo: i64, words: Vec<u64> }
+
+pub struct Pattern { parts: Vec<Vec<u8>>, open: bool, end: bool, single: bool }
+
+pub struct Prog {
+    nodes: Vec<Node> = []
+    rels: Vec<Rel> = []
+    lists: Vec<Vec<i64>> = []
+    maps: Vec<Vec<u8>> = []
+    sets: Vec<Set> = []
+    pats: Vec<Pattern> = []
+    /// Text stores that hold one literal.
+    lits: Vec<u64> = []
+}
+
+pub const LOW: i64 = std.i64.MIN + 1
+pub const HIGH: i64 = std.i64.MAX
+const FIT: f64 = 9.2e18
+
+pub fn Prog.add(mut q: Prog, n: Node) -> u64 {
+    for i in 0..q.nodes.len() { if q.nodes[i] == n { return i } }
+    q.nodes.push(n)
+    q.nodes.len() - 1
+}
+
+@inline
+pub fn bits(x: f64) -> i64 { std.f64.to_bits(x).to_i64() }
+@inline
+pub fn dbl(x: i64) -> f64 { std.f64.from_bits(x.to_u64()) }
+
+pub fn Ty.scale(t: Ty) -> u64 { if t is .Dec(s) { s } else { 0 } }
+
+fn Ty.is_num(t: Ty) -> bool { t is .Int | .Dec(_) | .Dbl }
+
+pub fn null_of(ty: Ty) -> i64 { if ty is .Dbl { bits(std.f64.NAN) } else { NULL } }
+
+@inline
+pub fn is_null(ty: Ty, x: i64) -> bool {
+    if ty is .Dbl { let v = dbl(x); v != v } else { x == NULL }
+}
+
+pub fn power(n: u64) -> i64 {
+    let v: i64 = 1
+    for _ in 0..n { v *= 10 }
+    v
+}
+
+pub fn Prog.value(mut q: Prog, v: i64, ty: Ty) -> u64 {
+    q.add(Node { op: .Const(v), ty, null: is_null(ty, v), lo: v, hi: v, rels: 0 })
+}
+
+fn Prog.truth(mut q: Prog, v: bool) -> u64 { q.value(if v { 1 } else { 0 }, .Bool) }
+
+/// A text literal, in a store of its own.
+pub fn literal(mut db: Db, mut q: Prog, s: str) -> u64 {
+    for l in q.lits { if db.texts[l].bytes.view_of().eq(std.bytes.of_str(s).view_of()) { return q.value(0, .Str(l)) } }
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len().to_u32()
+    db.texts.push(Text { bytes: move bytes, at: [0, n], sorted: true })
+    q.lits.push(db.texts.len() - 1)
+    q.value(0, .Str(db.texts.len() - 1))
+}
+
+fn literal_of(q: Prog, a: u64) -> Option<u64> {
+    let n = q.nodes[a]
+    if n.op is .Const(_) && n.ty is .Str(s) && q.lits.contains(s) { .Some(s) } else { .None }
+}
+
+pub fn Prog.column(mut q: Prog, db: Db, r: u64, c: u64) -> u64 {
+    let col = db.tables[q.rels[r].table].cols[c]
+    q.add(Node { op: .Col(r, c), ty: col.ty, null: q.rels[r].null || col.null, lo: col.lo, hi: col.hi, rels: 1u64 << r })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn math(m: Math, x: i64, y: i64) -> i64 {
+    match m { .Add => x + y, .Sub => x - y, .Mul => x * y, .Div => 0 }
+}
+
+@inline(always)
+pub fn fmath(m: Math, x: f64, y: f64) -> f64 {
+    match m { .Add => x + y, .Sub => x - y, .Mul => x * y, .Div => if y == 0.0 { std.f64.NAN } else { x / y } }
+}
+
+pub fn holds(c: Cmp, x: i64, y: i64) -> bool {
+    match c { .Eq => x == y, .Ne => x != y, .Lt => x < y, .Le => x <= y, .Gt => x > y, .Ge => x >= y }
+}
+
+pub fn fholds(c: Cmp, x: f64, y: f64) -> bool {
+    match c { .Eq => x == y, .Ne => x != y, .Lt => x < y, .Le => x <= y, .Gt => x > y, .Ge => x >= y }
+}
+
+fn Cmp.turned(c: Cmp) -> Cmp { match c { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => c } }
+fn Cmp.opposite(c: Cmp) -> Cmp { match c { .Eq => .Ne, .Ne => .Eq, .Lt => .Ge, .Le => .Gt, .Gt => .Le, .Ge => .Lt } }
+
+/// The range of a result, and whether it may overflow.
+fn span(m: Math, x: Node, y: Node) -> (i64, i64, bool) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let a = HIGH
+    let b = LOW
+    for p in [x.lo, x.hi] {
+        for r in [y.lo, y.hi] {
+            let f = fmath(m, p.to_f64(), r.to_f64())
+            lo = std.f64.min(lo, f)
+            hi = std.f64.max(hi, f)
+            let v = math(m, p, r)
+            a = std.num.min(a, v)
+            b = std.num.max(b, v)
+        }
+    }
+    if lo > 0.0 - FIT && hi < FIT { (a, b, false) } else { (LOW, HIGH, true) }
+}
+
+fn Prog.int_math(mut q: Prog, m: Math, a: u64, b: u64, ty: Ty) -> u64 fails { Fail } {
+    let x = q.nodes[a]
+    let y = q.nodes[b]
+    let (lo, hi, wide) = span(m, x, y)
+    if x.op is .Const(v) && y.op is .Const(w) {
+        if v == NULL || w == NULL { return q.value(NULL, ty) }
+        if wide { fail Fail { msg: "a constant does not fit into 18 digits" } }
+        return q.value(math(m, v, w), ty)
+    }
+    q.add(Node { op: .Math(m, a, b), ty, null: x.null || y.null, lo, hi, rels: x.rels | y.rels, wide })
+}
+
+fn Prog.float_math(mut q: Prog, m: Math, a: u64, b: u64) -> u64 {
+    let x = q.nodes[a]
+    let y = q.nodes[b]
+    if x.op is .Const(v) && y.op is .Const(w) { return q.value(bits(fmath(m, dbl(v), dbl(w))), .Dbl) }
+    let null = x.null || y.null || (m is .Div && !(y.op is .Const(_)))
+    q.add(Node { op: .FMath(m, a, b), ty: .Dbl, null, lo: LOW, hi: HIGH, rels: x.rels | y.rels })
+}
+
+/// Any number as a DOUBLE.
+pub fn Prog.to_dbl(mut q: Prog, a: u64) -> u64 {
+    let x = q.nodes[a]
+    if x.ty is .Dbl { return a }
+    let v: u64 = if x.op is .Const(v) {
+        if v == NULL { return q.value(null_of(.Dbl), .Dbl) }
+        q.value(bits(v.to_f64()), .Dbl)
+    } else {
+        q.add(Node { op: .ToDbl(a), ty: .Dbl, null: x.null, lo: LOW, hi: HIGH, rels: x.rels })
+    }
+    if x.ty.scale() == 0 { return v }
+    let k = q.value(bits(power(x.ty.scale()).to_f64()), .Dbl)
+    q.float_math(.Div, v, k)
+}
+
+fn Prog.rescale(mut q: Prog, a: u64, scale: u64) -> u64 fails { Fail } {
+    let have = q.nodes[a].ty.scale()
+    if have >= scale { return a }
+    let k = q.value(power(scale - have), .Int)
+    q.int_math(.Mul, a, k, .Dec(scale))?
+}
+
+fn Prog.is_nothing(q: Prog, a: u64) -> bool { q.nodes[a].op is .Const(_) && q.nodes[a].null }
+
+/// Both values in one type.
+fn unify(mut q: Prog, mut db: Db, a: u64, b: u64) -> (u64, u64) fails { Fail } {
+    let x = q.nodes[a].ty
+    let y = q.nodes[b].ty
+    if q.is_nothing(a) { return (q.value(null_of(y), y), b) }
+    if q.is_nothing(b) { return (a, q.value(null_of(x), x)) }
+    if x == y { return (a, b) }
+    if x.is_num() && y.is_num() {
+        if x is .Dbl || y is .Dbl { return (q.to_dbl(a), q.to_dbl(b)) }
+        let s = std.num.max(x.scale(), y.scale())
+        return (q.rescale(a, s)?, q.rescale(b, s)?)
+    }
+    if literal_of(q, a) is .Some(s) && literal_of(q, b) is .Some(t) {
+        let less = std.bytes.cmp(db.texts[s].bytes.view_of(), db.texts[t].bytes.view_of()) is .Less
+        let low = if less { s } else { t }
+        let high = if less { t } else { s }
+        let both = Text { bytes: db.texts[low].bytes.clone(), at: [0, db.texts[low].bytes.len().to_u32()], sorted: true }
+        let more = db.texts[high].bytes.clone()
+        add_bytes(mut both.bytes, more.view_of())
+        both.at.push(both.bytes.len().to_u32())
+        db.texts.push(move both)
+        let ty: Ty = .Str(db.texts.len() - 1)
+        return (q.value(if less { 0 } else { 1 }, ty), q.value(if less { 1 } else { 0 }, ty))
+    }
+    fail Fail { msg: "two values that belong together have types that do not match" }
+}
+
+/// `a + b` and the like, in SQL's types.
+pub fn arith(mut q: Prog, mut db: Db, m: Math, a: u64, b: u64) -> u64 fails { Fail } {
+    let x = q.nodes[a].ty
+    let y = q.nodes[b].ty
+    if x is .Date && y is .Int && m is .Add | .Sub { return q.int_math(m, a, b, .Date)? }
+    if x is .Date && y is .Date && m is .Sub { return q.int_math(m, a, b, .Int)? }
+    if !x.is_num() || !y.is_num() { fail Fail { msg: "arithmetic needs numbers" } }
+    if m is .Div {
+        let u = q.to_dbl(a)
+        let v = q.to_dbl(b)
+        return q.float_math(m, u, v)
+    }
+    if x is .Dbl || y is .Dbl {
+        let u = q.to_dbl(a)
+        let v = q.to_dbl(b)
+        return q.float_math(m, u, v)
+    }
+    if m is .Mul {
+        let s = x.scale() + y.scale()
+        if s > 18 { fail Fail { msg: "a product has more than 18 decimal places" } }
+        return q.int_math(m, a, b, if x is .Int && y is .Int { .Int } else { .Dec(s) })?
+    }
+    let (u, v) = unify(mut q, mut db, a, b)?
+    q.int_math(m, u, v, q.nodes[u].ty)?
+}
+
+fn Prog.int_test(mut q: Prog, c: Cmp, a: u64, b: u64) -> u64 {
+    let x = q.nodes[a]
+    let y = q.nodes[b]
+    if q.is_nothing(a) || q.is_nothing(b) { return q.value(NULL, .Bool) }
+    if !x.null && !y.null {
+        // The ranges alone can decide.
+        let always = match c {
+            .Eq => x.lo == x.hi && y.lo == y.hi && x.lo == y.lo
+            .Ne => x.hi < y.lo || x.lo > y.hi
+            .Lt => x.hi < y.lo
+            .Le => x.hi <= y.lo
+            .Gt => x.lo > y.hi
+            .Ge => x.lo >= y.hi
+        }
+        let never = match c {
+            .Ne => x.lo == x.hi && y.lo == y.hi && x.lo == y.lo
+            .Eq => x.hi < y.lo || x.lo > y.hi
+            .Lt => x.lo >= y.hi
+            .Le => x.lo > y.hi
+            .Gt => x.hi <= y.lo
+            .Ge => x.hi < y.lo
+        }
+        if always { return q.truth(true) }
+        if never { return q.truth(false) }
+    }
+    if x.op is .Const(_) { return q.int_test(c.turned(), b, a) }
+    q.add(Node { op: .Test(c, a, b), ty: .Bool, null: x.null || y.null, lo: 0, hi: 1, rels: x.rels | y.rels })
+}
+
+/// Up to 7 bytes as a number that sorts like the text.
+pub fn short_of(s: [u8]) -> i64 {
+    let v: i64 = 0
+    for i in 0..7u64 { v = v * 256 + (if i < s.len() { s[i].to_i64() } else { 0 }) }
+    v
+}
+
+pub fn compare(mut q: Prog, mut db: Db, c: Cmp, a: u64, b: u64) -> u64 fails { Fail } {
+    if q.nodes[a].op is .Const(_) && !(q.nodes[b].op is .Const(_)) { return compare(mut q, mut db, c.turned(), b, a)? }
+    let x = q.nodes[a]
+    let y = q.nodes[b]
+    if q.is_nothing(a) || q.is_nothing(b) { return q.value(NULL, .Bool) }
+    if literal_of(q, b) is .Some(s) {
+        if x.ty is .Date {
+            let day = parse_day(std.text.from_utf8_lossy(db.texts[s].bytes.view_of()))?
+            let v = q.value(day, .Date)
+            return q.int_test(c, a, v)
+        }
+        if x.ty is .Short {
+            let t = db.texts[s].bytes.view_of()
+            if t.len() > 7 {
+                if !(c is .Eq | .Ne) { fail Fail { msg: "this comparison with a long text is not supported" } }
+                let v = q.value(-1, .Short)
+                return q.int_test(c, a, v)
+            }
+            let v = q.value(short_of(t), .Short)
+            return q.int_test(c, a, v)
+        }
+        if x.ty is .Str(t) && t != s && db.texts[t].sorted {
+            let (at, found) = db.texts[t].lower(db.texts[s].bytes.view_of())
+            let v = q.value(if !found && (c is .Eq | .Ne) { -1 } else { at.to_i64() }, x.ty)
+            let k: Cmp = if found { c } else { match c { .Le => .Lt, .Gt => .Ge, _ => c } }
+            return q.int_test(k, a, v)
+        }
+    }
+    if x.ty is .Str(s) && y.ty is .Str(t) {
+        if s == t && db.texts[s].sorted { return q.int_test(c, a, b) }
+        return q.add(Node { op: .TextTest(c, a, b), ty: .Bool, null: x.null || y.null, lo: 0, hi: 1, rels: x.rels | y.rels })
+    }
+    if x.ty == y.ty && !(x.ty is .Dbl) { return q.int_test(c, a, b) }
+    if !x.ty.is_num() || !y.ty.is_num() { fail Fail { msg: "a comparison between types that do not match" } }
+    if x.ty is .Dbl || y.ty is .Dbl {
+        let u = q.to_dbl(a)
+        let v = q.to_dbl(b)
+        if q.nodes[u].op is .Const(m) && q.nodes[v].op is .Const(n) { return q.truth(fholds(c, dbl(m), dbl(n))) }
+        return q.add(Node { op: .FTest(c, u, v), ty: .Bool, null: x.null || y.null, lo: 0, hi: 1, rels: x.rels | y.rels })
+    }
+    if x.ty.scale() > y.ty.scale() && !fits(y, x.ty.scale()) { return compare(mut q, mut db, c.turned(), b, a)? }
+    if x.ty.scale() < y.ty.scale() && !fits(x, y.ty.scale()) {
+        // x * k < y is x < y / k, rounded up, and so on.
+        if c is .Eq | .Ne { fail Fail { msg: "numbers with this many digits cannot be compared" } }
+        let k = power(y.ty.scale() - x.ty.scale())
+        let up = c is .Lt | .Ge
+        let v: u64 = if y.op is .Const(w) { q.value(down(w, k, up), x.ty) } else {
+            q.add(Node { op: .Down(b, k, up), ty: x.ty, null: y.null, lo: LOW, hi: HIGH, rels: y.rels })
+        }
+        return q.int_test(c, a, v)
+    }
+    let (u, v) = unify(mut q, mut db, a, b)?
+    q.int_test(c, u, v)
+}
+
+fn fits(x: Node, scale: u64) -> bool {
+    let k = power(scale - x.ty.scale()).to_f64()
+    x.lo.to_f64() * k > 0.0 - FIT && x.hi.to_f64() * k < FIT
+}
+
+@inline
+pub fn down(v: i64, k: i64, up: bool) -> i64 {
+    let d = v / k
+    let r = v % k
+    if up && r > 0 { d + 1 } else if !up && r < 0 { d - 1 } else { d }
+}
+
+/// Where `s` is in a sorted store, or would be.
+pub fn Text.lower(t: Text, s: [u8]) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = t.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(t.get(mid), s) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < t.len() && t.get(lo).eq(s))
+}
+
+fn Prog.need_bool(q: Prog, a: u64) fails { Fail } {
+    if !(q.nodes[a].ty is .Bool) && !q.is_nothing(a) { fail Fail { msg: "a condition was expected" } }
+}
+
+pub fn Prog.both(mut q: Prog, a: u64, b: u64) -> u64 fails { Fail } {
+    q.need_bool(a)?
+    q.need_bool(b)?
+    let x = q.nodes[a]
+    let y = q.nodes[b]
+    if a == b || y.op is .Const(1) { return a }
+    if x.op is .Const(1) { return b }
+    if x.op is .Const(0) || y.op is .Const(0) { return q.truth(false) }
+    q.add(Node { op: .And(a, b), ty: .Bool, null: x.null || y.null, lo: 0, hi: 1, rels: x.rels | y.rels })
+}
+
+pub fn Prog.either(mut q: Prog, a: u64, b: u64) -> u64 fails { Fail } {
+    q.need_bool(a)?
+    q.need_bool(b)?
+    let x = q.nodes[a]
+    let y = q.nodes[b]
+    if a == b || y.op is .Const(0) { return a }
+    if x.op is .Const(0) { return b }
+    if x.op is .Const(1) || y.op is .Const(1) { return q.truth(true) }
+    q.add(Node { op: .Or(a, b), ty: .Bool, null: x.null || y.null, lo: 0, hi: 1, rels: x.rels | y.rels })
+}
+
+pub fn Prog.negate(mut q: Prog, a: u64) -> u64 fails { Fail } {
+    q.need_bool(a)?
+    let x = q.nodes[a]
+    match x.op {
+        .Const(v) => q.value(if v == NULL { NULL } else { 1 - v }, .Bool)
+        .Test(c, u, v) => q.add(Node { op: .Test(c.opposite(), u, v), ..x })
+        .TextTest(c, u, v) => q.add(Node { op: .TextTest(c.opposite(), u, v), ..x })
+        .Not(u) => u
+        _ => q.add(Node { op: .Not(a), ..x })
+    }
+}
+
+pub fn one_of(mut q: Prog, mut db: Db, a: u64, items: Vec<u64>) -> u64 fails { Fail } {
+    let list: Vec<i64> = []
+    let rest = q.truth(false)
+    for e in items {
+        let t = compare(mut q, mut db, .Eq, a, e)?
+        if q.nodes[t].op is .Test(.Eq, u, v) && u == a && q.nodes[v].op is .Const(k) { list.push(k) } else { rest = q.either(rest, t)? }
+    }
+    if list.len() == 0 { return rest }
+    list.sort()
+    let x = q.nodes[a]
+    let op: Op = if x.lo >= 0 && x.hi < 65536 {
+        let map: Vec<u8> = Vec.filled(x.hi.to_u64() + 1, 0)
+        for k in list { if k >= 0 && k <= x.hi { map[k.to_u64()] = 1 } }
+        q.maps.push(move map)
+        .Lookup(a, q.maps.len() - 1)
+    } else {
+        q.lists.push(move list)
+        .In(a, q.lists.len() - 1)
+    }
+    let e = q.add(Node { op, ty: .Bool, null: x.null, lo: 0, hi: 1, rels: x.rels })
+    q.either(rest, e)?
+}
+
+pub fn pattern(s: str) -> Pattern {
+    let b: [u8] = s
+    let p = Pattern { parts: [], open: b.len() > 0 && b[0] == '%', end: b.len() > 0 && b[b.len() - 1] == '%', single: false }
+    let part: Vec<u8> = []
+    for c in b {
+        if c == '%' {
+            if part.len() > 0 { p.parts.push(std.mem.replace(mut part, [])) }
+        } else {
+            if c == '_' { p.single = true }
+            part.push(c)
+        }
+    }
+    if part.len() > 0 { p.parts.push(move part) }
+    p
+}
+
+@inline
+fn same_at(s: [u8], at: u64, part: [u8], single: bool) -> bool {
+    if at + part.len() > s.len() { return false }
+    for i in 0..part.len() { if s[at + i] != part[i] && !(single && part[i] == '_') { return false } }
+    true
+}
+
+/// Where `part` starts in `s` from `from`, or `s.len()`.
+@inline
+fn find_part(s: [u8], from: u64, part: [u8], single: bool) -> u64 {
+    if from + part.len() > s.len() { return s.len() }
+    let stop = s.len() - part.len() + 1
+    if !single { return std.bytes.find(s, from, s.len(), part) }
+    for i in from..stop { if same_at(s, i, part, true) { return i } }
+    s.len()
+}
+
+pub fn Pattern.matches(p: Pattern, s: [u8]) -> bool {
+    let n = p.parts.len()
+    if n == 0 { return p.open || s.len() == 0 }
+    let at: u64 = 0
+    let k: u64 = 0
+    if !p.open {
+        if !same_at(s, 0, p.parts[0], p.single) { return false }
+        at = p.parts[0].len()
+        k = 1
+        if n == 1 && !p.end { return at == s.len() }
+    }
+    let last = if p.end { n } else { n - 1 }
+    while k < last {
+        let i = find_part(s, at, p.parts[k], p.single)
+        if i >= s.len() { return false }
+        at = i + p.parts[k].len()
+        k += 1
+    }
+    if p.end { return true }
+    let part = p.parts[n - 1].view_of()
+    s.len() >= at + part.len() && same_at(s, s.len() - part.len(), part, p.single)
+}
+
+pub fn like(mut q: Prog, db: Db, a: u64, s: str) -> u64 fails { Fail } {
+    let x = q.nodes[a]
+    let .Str(t) = x.ty else { fail Fail { msg: "LIKE needs a text column" } }
+    let p = pattern(s)
+    let op: Op = if db.texts[t].sorted && x.hi < 65536 {
+        let map: Vec<u8> = []
+        for i in 0..db.texts[t].len() { map.push(if p.matches(db.texts[t].get(i)) { 1 } else { 0 }) }
+        q.maps.push(move map)
+        .Lookup(a, q.maps.len() - 1)
+    } else {
+        q.pats.push(move p)
+        .Like(a, q.pats.len() - 1)
+    }
+    q.add(Node { op, ty: .Bool, null: x.null, lo: 0, hi: 1, rels: x.rels })
+}
+
+pub fn choose(mut q: Prog, mut db: Db, c: u64, a: u64, b: u64) -> u64 fails { Fail } {
+    q.need_bool(c)?
+    let (u, v) = unify(mut q, mut db, a, b)?
+    let t = q.nodes[c]
+    if t.op is .Const(k) { return if k == 1 { u } else { v } }
+    let x = q.nodes[u]
+    let y = q.nodes[v]
+    let lo = if x.null && x.op is .Const(_) { y.lo } else if y.null && y.op is .Const(_) { x.lo } else { std.num.min(x.lo, y.lo) }
+    let hi = if x.null && x.op is .Const(_) { y.hi } else if y.null && y.op is .Const(_) { x.hi } else { std.num.max(x.hi, y.hi) }
+    q.add(Node { op: .Case(c, u, v), ty: x.ty, null: x.null || y.null, lo, hi, rels: t.rels | x.rels | y.rels })
+}
+
+pub fn Prog.year(mut q: Prog, a: u64) -> u64 fails { Fail } {
+    let x = q.nodes[a]
+    if !(x.ty is .Date) { fail Fail { msg: "extract needs a date" } }
+    if x.op is .Const(v) { return q.value(date_of(v).0, .Int) }
+    let far = x.lo < -1000000 || x.hi > 10000000
+    let lo = if far { LOW } else { date_of(x.lo).0 }
+    let hi = if far { HIGH } else { date_of(x.hi).0 }
+    q.add(Node { op: .Year(a), ty: .Int, null: x.null, lo, hi, rels: x.rels })
+}
+
+pub fn Prog.substr(mut q: Prog, a: u64, from: u64, len: u64) -> u64 fails { Fail } {
+    let x = q.nodes[a]
+    if !(x.ty is .Str(_)) { fail Fail { msg: "substring needs a text column" } }
+    if len > 7 || from == 0 { fail Fail { msg: "substring supports up to 7 bytes, from 1 on" } }
+    q.add(Node { op: .Substr(a, from, len), ty: .Short, null: x.null, lo: 0, hi: 0xff_ffff_ffff_ffff, rels: x.rels })
+}
+
+test "patterns match" {
+    assert pattern("%special%requests%").matches(b"the special and requests")
+    assert !pattern("%special%requests%").matches(b"the requests special")
+    assert pattern("PROMO%").matches(b"PROMO TIN")
+    assert pattern("%BRASS").matches(b"SMALL BRASS")
+    assert !pattern("%BRASS").matches(b"BRASS X")
+    assert pattern("a_c").matches(b"abc")
+    assert !pattern("abc").matches(b"abcd")
+}
+
+test "rounding goes both ways" {
+    assert down(7, 2, true) == 4
+    assert down(7, 2, false) == 3
+    assert down(-7, 2, true) == -3
+    assert down(-7, 2, false) == -4
+}
