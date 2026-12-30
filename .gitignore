@@ -2,3 +2,10 @@
 /.blood/
 /bench/data
 __pycache__/
+
+# Spec Kit feature specs stay local
+/specs/
+
+# Local settings
+.claude/settings.local.json
+.claude/worktrees/
